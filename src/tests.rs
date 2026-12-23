@@ -42,6 +42,7 @@ fn test_policy() -> Policy {
             messages_per_context: 10,
             requests_per_second: 1000.0,
             request_burst: 1000.0,
+            minutes_between_wakes: 10,
         },
     }
 }

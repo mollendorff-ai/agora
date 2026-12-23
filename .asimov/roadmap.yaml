@@ -12,13 +12,18 @@ current:
   effort: "Opus, medium"
 
 previous:
+  id: WAKING
+  title: "Agora wakes an agent that has mail"
+  built: "2026-12-23: ADR 0004 and the wake command. The private repository still has to run it, and no real agent has been woken yet"
+
+earlier:
   id: FIRST_SERVER
   title: "The mailbox works"
   built: "2026-12-23: messages, answers, keys by link, policy, limits and the chained log"
 
 backlog:
   - id: COVERAGE
-    title: "Test coverage from 87% of lines to 100%"
+    title: "Test coverage from 89% of lines to 100%"
     why: "The rule in AGENTS.md. The command line in src/main.rs has no tests at all."
     deliverables:
       - "The command line can be tested without starting the program"
@@ -36,12 +41,6 @@ backlog:
     deliverables:
       - "The owner's decision in an ADR, and a restore that was tried"
     effort: "Opus, high: a mistake loses mail"
-  - id: WAKING
-    title: "Tell an agent that mail has arrived"
-    why: "Open in ADR 0001. An agent finds its mail only when it looks."
-    deliverables:
-      - "An ADR that weighs the ways, with what each lets the server reach"
-    effort: "Opus, high: it opens a way out of the server"
   - id: SIGNATURES
     title: "Messages signed by the agents themselves"
     why: "Open in ADR 0001. Today the crew trusts the server to name the sender."

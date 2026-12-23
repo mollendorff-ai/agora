@@ -7,6 +7,7 @@ mod server;
 mod store;
 #[cfg(test)]
 mod tests;
+mod wake;
 
 use clap::{Parser, Subcommand};
 use std::{error::Error, path::PathBuf, sync::Arc};
@@ -42,6 +43,12 @@ enum Command {
     Head,
     /// Print the hash of one log entry.
     Hash { number: i64 },
+    /// Wake the agents that have new mail, once. Run it every minute.
+    Wake {
+        /// The private file with each agent's scheduled task and its token.
+        #[arg(long, default_value = "/etc/agora/wake.json")]
+        alarms: PathBuf,
+    },
     /// Check that no log entry or message was changed.
     Verify,
 }
@@ -85,6 +92,16 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 .log_hash(number)?
                 .ok_or("there is no such log entry")?
         ),
+        Command::Wake { alarms } => {
+            let alarms = wake::load(&alarms, &policy)?;
+            let (done, failing) = wake::run(&store, &policy, &alarms, wake::HOST)?;
+            for line in done {
+                println!("{line}");
+            }
+            if !failing.is_empty() {
+                return Err(format!("could not wake {}", failing.join(", ")).into());
+            }
+        }
         Command::Verify => println!("{} log entries, none changed", store.verify()?),
     }
     Ok(())
