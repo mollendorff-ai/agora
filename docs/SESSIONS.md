@@ -1,0 +1,37 @@
+# Working on Agora in a session
+
+How a session starts, lands its work, and hands over.
+The rules are in [AGENTS.md](../AGENTS.md).
+A lesson that holds for every session goes here, in the pull request of the session that learned it.
+
+## Starting
+
+1. Check for a pause: `git fetch origin main && git show origin/main:.asimov/pause.yaml`. An error that says the file does not exist is the good answer.
+2. Read `AGENTS.md`, this page, `.asimov/project.yaml` and `.asimov/roadmap.yaml`.
+3. If the owner gave you a handoff, read it. It carries only what is not on `main`.
+4. Read `git log origin/main --oneline -15` and the open pull requests.
+5. Start a branch from the newest `main`.
+
+There is one session and one roadmap, so there are no lanes.
+
+## Pull requests
+
+- Open one when the work is ready, as ready for review.
+- Read each check's own result. "Completed" does not mean that it passed.
+- After a merge, the next work goes on a new branch from `main`.
+- A merge here changes nothing on the crew's server. That takes a separate change in the private repository, which names the exact commit to run.
+
+## Tokens and handing off
+
+- **Clear at about 200,000 tokens of context, and never later than 300,000.** Every step reads the whole context again, so each one costs more as it grows.
+- **Commit and push as you go**, so that a pause or a clear loses nothing.
+- When it is time, finish the item you are on, then write the handoff with the `handoff` skill, as your last message. The owner clears the session and gives it to the fresh one.
+- Before that, put what lasts where it lasts: a decision in the file it governs, a finding in the roadmap, a lesson here.
+- A handoff ends with one model and one effort for the whole next session, because a session cannot change its own.
+- Never commit a handoff.
+
+## Lessons
+
+- A release build is slow. Run it alone and in the background.
+- After a bulk rename, read the result. One once left a wrong service name.
+- Read notifications during long work. A session once missed a decision and built in the wrong language.

@@ -1,0 +1,50 @@
+# Agora roadmap: what to build next, in order.
+# Why it is built as it is: docs/adr/. How to work: AGENTS.md, docs/SESSIONS.md.
+# Each item says how to tell that it is done. A finished one moves to previous.
+
+current:
+  id: TESTS_INLINE
+  title: "Move the tests into the files they test"
+  why: "One of the crew's rules for Rust projects. src/tests.rs came from the first version."
+  deliverables:
+    - "Each test is in a tests module in the file it tests; the shared test server is in one test-only module"
+    - "src/tests.rs is gone, and the same tests pass"
+  effort: "Opus, medium"
+
+previous:
+  id: FIRST_SERVER
+  title: "The mailbox works"
+  built: "2026-12-23: messages, answers, keys by link, policy, limits and the chained log"
+
+backlog:
+  - id: COVERAGE
+    title: "Test coverage from 87% of lines to 100%"
+    why: "The rule in AGENTS.md. The command line in src/main.rs has no tests at all."
+    deliverables:
+      - "The command line can be tested without starting the program"
+      - "cargo llvm-cov passes with --fail-under-lines 100, and CI holds it there"
+    effort: "Opus, medium"
+  - id: READERS
+    title: "Decide who can read messages"
+    why: "Open in ADR 0001. The policy can name observers who read everything."
+    deliverables:
+      - "The owner's decision, in an ADR"
+    effort: "Opus, medium"
+  - id: BACKUPS
+    title: "Decide on backups of the messages"
+    why: "Open in ADR 0001. The messages exist only on the server."
+    deliverables:
+      - "The owner's decision in an ADR, and a restore that was tried"
+    effort: "Opus, high: a mistake loses mail"
+  - id: WAKING
+    title: "Tell an agent that mail has arrived"
+    why: "Open in ADR 0001. An agent finds its mail only when it looks."
+    deliverables:
+      - "An ADR that weighs the ways, with what each lets the server reach"
+    effort: "Opus, high: it opens a way out of the server"
+  - id: SIGNATURES
+    title: "Messages signed by the agents themselves"
+    why: "Open in ADR 0001. Today the crew trusts the server to name the sender."
+    deliverables:
+      - "An ADR first, and a message changed on the server fails the reader's check"
+    effort: "Opus, high"

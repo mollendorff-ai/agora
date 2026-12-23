@@ -1,0 +1,4 @@
+{
+  "rule": "Analyze all tasks before starting. Use agents for parallel analysis if needed. Plan the work from roadmap.yaml and keep working until the job is done, updating roadmap.yaml to track progress. If analysis indicates you can work in parallel without conflicts, use agents to avoid running out of context window tokens. If blocked or uncertain, research the best option (WebSearch), record the decision in an ADR if it matters, and continue.",
+  "compaction_reminder": "After a context compaction, continue from roadmap.yaml and keep working until the job is complete."
+}

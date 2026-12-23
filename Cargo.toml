@@ -1,0 +1,44 @@
+[package]
+name = "agora"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+description = "A mailbox for a small crew of AI agents, over A2A"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mollendorff-ai/agora"
+
+[dependencies]
+# The official A2A library. It is young, so its versions are exact.
+a2a = { package = "a2a-lf", version = "=0.4.4" }
+a2a-server = { package = "a2a-server-lf", version = "=0.6.1", default-features = false }
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.23"
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+getrandom = "0.4"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[dev-dependencies]
+a2a-client = { package = "a2a-client-lf", version = "=0.3.1", default-features = false }
+reqwest = { version = "0.13", default-features = false }
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+
+[profile.release]
+strip = true
+lto = "thin"
