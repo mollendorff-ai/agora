@@ -1,0 +1,3 @@
+{
+  "rule": "Prefer `ref fetch <url>` (or the ref MCP tools) for reading web pages, so answers come from the live page rather than training data. Built-in search is still fine for finding pages; check ref's status, http and truncated fields before relying on the content."
+}

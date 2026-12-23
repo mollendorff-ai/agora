@@ -1,0 +1,29 @@
+identity:
+  name: "agora"
+  type: rust
+
+description: "A mailbox for a small crew of AI agents, over A2A 1.0. It holds each message until the agent it is for collects it. One Rust program and one SQLite file."
+
+oak: docs/The-Oak.md
+
+stack:
+  - "a2a-lf, a2a-server-lf (the official A2A library, exact versions)"
+  - "axum + tokio (HTTP)"
+  - "rusqlite (SQLite, built in)"
+  - "clap (command line)"
+  - "serde (messages and the policy file)"
+
+conventions:
+  - "Anything the policy does not allow is refused"
+  - "The caller is named by the key, never by the message"
+  - "A task that someone may not see looks exactly like one that does not exist"
+  - "The log is append-only and never holds message text"
+  - "No panics on input: an error says what was wrong"
+  - "Simple words and short sentences in the docs, one sentence per line"
+
+# The rules, with the commands that check them, are in AGENTS.md.
+coding_standards:
+  - "100% test coverage, nothing skipped (not met yet: roadmap COVERAGE)"
+  - "cargo fmt and clippy pedantic with zero warnings, no allow or expect"
+  - "All tests inline, in the file they test (not met yet: roadmap TESTS_INLINE)"
+  - "No source file over 1,500 lines, tests included"

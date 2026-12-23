@@ -1,0 +1,18 @@
+{
+  "agents": {
+    "ann": { "description": "An example agent. She may write to bob about anything." },
+    "bob": { "description": "An example agent. He may ask ann for a review." }
+  },
+  "observers": ["owner"],
+  "rules": [
+    { "from": ["ann"], "to": ["bob"], "kinds": ["*"] },
+    { "from": ["bob"], "to": ["ann"], "kinds": ["review"] }
+  ],
+  "limits": {
+    "messageBytes": 65536,
+    "messagesPerDay": 500,
+    "messagesPerContext": 100,
+    "requestsPerSecond": 10,
+    "requestBurst": 100
+  }
+}
