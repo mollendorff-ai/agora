@@ -42,6 +42,10 @@ CREATE TABLE IF NOT EXISTS entries (
   author TEXT NOT NULL, message_id TEXT NOT NULL, content TEXT NOT NULL,
   UNIQUE (author, message_id)) STRICT;
 CREATE INDEX IF NOT EXISTS entries_task ON entries (task, seq);
+CREATE TABLE IF NOT EXISTS wakes (
+  seq INTEGER PRIMARY KEY REFERENCES log (seq), agent TEXT NOT NULL, at INTEGER NOT NULL,
+  upto INTEGER NOT NULL, outcome TEXT NOT NULL) STRICT;
+CREATE INDEX IF NOT EXISTS wakes_agent ON wakes (agent, seq);
 ";
 
 pub type Result<T> = std::result::Result<T, rusqlite::Error>;

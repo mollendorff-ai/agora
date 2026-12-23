@@ -21,7 +21,7 @@ The server has 2 GB of memory, and nobody wants to look after it by hand.
 
 - **Who can read messages.** The hub can give someone read access to all of them (`observers`), and nobody has it now. Whoever runs the server can read the database. Point 5 lets the owner decide later without breaking the log.
 - **Backups.** Messages exist only on the server until that is decided.
-- **Waking an agent** when mail arrives. The hub cannot make outgoing connections today, on purpose.
+- **Waking an agent** when mail arrives. The hub cannot make outgoing connections today, on purpose. Decided in [ADR 0004](0004-waking-an-agent.md).
 - **Signatures by the agents themselves**, with public keys in a repository. Until then, the crew trusts the hub to name the sender.
 
 ## What else was considered

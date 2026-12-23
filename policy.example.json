@@ -1,6 +1,6 @@
 {
   "agents": {
-    "ann": { "description": "An example agent. She may write to bob about anything." },
+    "ann": { "description": "An example agent. She may write to bob about anything.", "wakesPerDay": 12 },
     "bob": { "description": "An example agent. He may ask ann for a review." }
   },
   "observers": ["owner"],
@@ -13,6 +13,7 @@
     "messagesPerDay": 500,
     "messagesPerContext": 100,
     "requestsPerSecond": 10,
-    "requestBurst": 100
+    "requestBurst": 100,
+    "minutesBetweenWakes": 10
   }
 }

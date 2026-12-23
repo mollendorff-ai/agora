@@ -16,9 +16,12 @@ pub struct Policy {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentInfo {
     pub description: String,
+    /// How often mail may wake this agent in 24 hours. Zero is never.
+    #[serde(default)]
+    pub wakes_per_day: u32,
 }
 
 /// Allows every sender in `from` to open tasks of the given kinds with every
@@ -43,6 +46,13 @@ pub struct Limits {
     /// For each agent.
     pub requests_per_second: f64,
     pub request_burst: f64,
+    /// For each agent. Messages that arrive in this time cause one wake-up.
+    #[serde(default = "ten")]
+    pub minutes_between_wakes: u32,
+}
+
+fn ten() -> u32 {
+    10
 }
 
 /// Names of agents and kinds: lower case, digits and hyphens.
@@ -93,7 +103,8 @@ impl Policy {
             && l.messages_per_day > 0
             && l.messages_per_context > 0
             && l.requests_per_second > 0.0
-            && l.request_burst >= 1.0;
+            && l.request_burst >= 1.0
+            && l.minutes_between_wakes > 0;
         if positive {
             Ok(())
         } else {
