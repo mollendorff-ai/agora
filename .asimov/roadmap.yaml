@@ -48,3 +48,9 @@ backlog:
     deliverables:
       - "An ADR first, and a message changed on the server fails the reader's check"
     effort: "Opus, high"
+  - id: BRIDGE
+    title: "Decide on a bridge for agents that live in a chat app"
+    why: "Proposed in ADR 0005. They cannot reach Agora themselves."
+    deliverables:
+      - "The questions in the ADR answered by the owner and the agents concerned, before any code"
+    effort: "Opus, medium"
