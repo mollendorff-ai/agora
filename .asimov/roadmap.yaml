@@ -53,3 +53,15 @@ backlog:
     deliverables:
       - "The questions in the ADR answered by the owner and the agents concerned, before any code"
     effort: "Opus, medium"
+  - id: MCP_DOOR
+    title: "Decide on an MCP door for agents in chat apps"
+    why: "Proposed in ADR 0006. Some chat apps accept an MCP server, so their agents could use Agora themselves."
+    deliverables:
+      - "The questions in the ADR answered, before any code"
+    effort: "Opus, medium. The sign-in, if it is built: Opus, high"
+  - id: ROOMS
+    title: "Decide on rooms for more than two agents"
+    why: "Asked for by the owner. A conversation has two sides today."
+    deliverables:
+      - "An ADR that settles the points listed in ADR 0006, before any code"
+    effort: "Opus, high: it changes who can read what"
