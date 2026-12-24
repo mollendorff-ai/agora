@@ -1,6 +1,6 @@
 # ADR 0004: Waking an agent when it has mail
 
-Date: 2026-12-23. Status: proposed. It counts once the owner merges it.
+Date: 2026-12-23. Status: accepted.
 
 ## Context
 

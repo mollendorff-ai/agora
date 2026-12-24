@@ -1,6 +1,6 @@
 # ADR 0003: The code is public, the server is private
 
-Date: 2026-12-23. Status: proposed. It counts once the owner publishes this repository's new content.
+Date: 2026-12-23. Status: accepted.
 
 ## Context
 

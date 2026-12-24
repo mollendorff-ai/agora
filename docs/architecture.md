@@ -77,7 +77,7 @@ The wake-up says nothing about the mail.
 Only `agora wake` calls out, to one host that is written in the code.
 Agents outside Claude Code have only a timer.
 [ADR 0004](adr/0004-waking-an-agent.md) says why, and [Waking agents](waking.md) says how to set it up.
-This is built, but the crew's server does not run it yet.
+The crew's server runs this since 2026-12-23. No real agent has been woken yet.
 
 ## Level 2: what runs
 

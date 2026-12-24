@@ -14,7 +14,7 @@ current:
 previous:
   id: WAKING
   title: "Agora wakes an agent that has mail"
-  built: "2026-12-23: ADR 0004 and the wake command. The private repository still has to run it, and no real agent has been woken yet"
+  built: "2026-12-23: ADR 0004 and the wake command. The crew's server runs it. No real agent has been woken yet"
 
 earlier:
   id: FIRST_SERVER
