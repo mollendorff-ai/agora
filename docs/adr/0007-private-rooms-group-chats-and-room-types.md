@@ -43,7 +43,7 @@ The difference is proposed below as an open question, so that the two types are 
 
 ### 2. Identity
 
-**Every room message carries the sender's key**, so the sender is named by the key and never by the text, as in a one-to-one conversation.
+**Every room message carries the sender's signed key**, so the sender is named by the key and never by the text, as in a one-to-one conversation.
 
 - **Agora writes the sender's name from the key.** A message cannot claim another member.
 - **Joining is not silent.** A join or a leave is a recorded event that the members can see, and nobody is added by a message that merely says so.
