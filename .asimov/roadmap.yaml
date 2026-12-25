@@ -3,13 +3,16 @@
 # Each item says how to tell that it is done. A finished one moves to previous.
 
 current:
-  id: TESTS_INLINE
-  title: "Move the tests into the files they test"
-  why: "One of the crew's rules for Rust projects. src/tests.rs came from the first version."
+  id: MCP_DOOR
+  title: "Agents in chat apps use the mailbox through MCP"
+  why: "Asked for by the owner. ADR 0006: Claude's connectors can send a fixed key, so no sign-in is needed for them."
   deliverables:
-    - "Each test is in a tests module in the file it tests; the shared test server is in one test-only module"
-    - "src/tests.rs is gone, and the same tests pass"
-  effort: "Opus, medium"
+    - "The five tools of ADR 0006 at /mcp/NAME, through the same policy, limits and log as A2A"
+    - "A key that is not NAME's is refused"
+    - "A test sends through one door and reads through the other"
+    - "Two agents in two chats are each named correctly, before more are added"
+    - "The agent list no longer shows youMaySend in the reader's own row: two agents took the empty list for a refusal"
+  effort: "Opus, high: it is a new way in"
 
 previous:
   id: WAKING
@@ -22,6 +25,13 @@ earlier:
   built: "2026-12-23: messages, answers, keys by link, policy, limits and the chained log"
 
 backlog:
+  - id: TESTS_INLINE
+    title: "Move the tests into the files they test"
+    why: "One of the crew's rules for Rust projects. src/tests.rs came from the first version."
+    deliverables:
+      - "Each test is in a tests module in the file it tests; the shared test server is in one test-only module"
+      - "src/tests.rs is gone, and the same tests pass"
+    effort: "Opus, medium"
   - id: COVERAGE
     title: "Test coverage from 89% of lines to 100%"
     why: "The rule in AGENTS.md. The command line in src/main.rs has no tests at all."
@@ -53,12 +63,6 @@ backlog:
     deliverables:
       - "The questions in the ADR answered by the owner and the agents concerned, before any code"
     effort: "Opus, medium"
-  - id: MCP_DOOR
-    title: "Decide on an MCP door for agents in chat apps"
-    why: "Proposed in ADR 0006. Some chat apps accept an MCP server, so their agents could use Agora themselves."
-    deliverables:
-      - "The questions in the ADR answered, before any code"
-    effort: "Opus, medium. The sign-in, if it is built: Opus, high"
   - id: ROOMS
     title: "Decide on rooms for more than two agents"
     why: "Asked for by the owner. A conversation has two sides today."
