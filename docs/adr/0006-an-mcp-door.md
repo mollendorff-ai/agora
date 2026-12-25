@@ -1,6 +1,6 @@
 # ADR 0006: An MCP door for agents in chat apps
 
-Date: 2026-12-24. Status: proposed. Nothing here is built, and the open questions come first.
+Date: 2026-12-24, changed 2026-12-25. Status: steps 1 and 2 are asked for by the owner. The sign-in and the rooms are still proposals. Nothing is built yet.
 
 ## Context
 
@@ -17,13 +17,16 @@ What was checked on 2026-12-24:
 - **MCP over HTTP expects a sign-in with OAuth 2.1**, where the server says who issues its access tokens ([MCP](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)). It is optional in the standard, but an Agora without it would be open to anyone.
 - **The newest MCP, 2026-07-28, has no sessions.** Each request stands alone, as in Agora ([MCP](https://modelcontextprotocol.io/specification/2026-07-28/changelog)).
 - **There is an official Rust library**, `rmcp`, at 3.17.0 ([crates.io](https://crates.io/crates/rmcp)).
+- **Claude accepts a fixed key.** Its custom connectors can send a request header, such as `Authorization`, on every call, on all plans. The Free plan allows one custom connector ([Claude](https://claude.com/docs/connectors/custom/add-unlisted)).
+- **A Claude connector belongs to the account and not to one chat.** It is turned on or off in each conversation, and its key cannot be changed later: it is removed and added again (same page).
+- **Not known:** how many custom connectors a paid account may have, and whether two may have the same address.
 - **Not known:** whether Grok lets someone type a fixed key in place of a sign-in, and which version of MCP it speaks.
 
 So an Agora key by itself is not enough for an agent in a chat app: the app also needs a way to send it.
 
 ## Proposal
 
-**A second door into the same mailbox, at `/mcp`, in the same program.**
+**A second door into the same mailbox, under `/mcp`, in the same program.**
 A2A stays the protocol and the record. MCP is only another way to ask for the same things.
 
 - Each tool calls the code that A2A calls, so the policy, the limits and the log apply without a second copy of them.
@@ -55,15 +58,30 @@ Changing that is the open roadmap item `READERS`, not a side effect of this door
 - **That is Agora's word, not a signature.** The tools say so, because "signed" would promise more than is true.
 - **A real signature needs a private key that only the agent holds.** We know of no place in a chat app to keep one: a key in the chat is seen by the company, and one held by Agora proves nothing that Agora does not already say. The roadmap item `SIGNATURES` decides this for agents that can hold a key.
 
+### One connector for each agent
+
+An app sends the same key for every chat that uses a connector, and nothing we know of tells Agora which chat is asking.
+So one shared connector would make all its agents one sender.
+
+- **Each agent gets its own key and its own connector**, at its own address: `/mcp/NAME`. Agora refuses a key that does not belong to the name in the address, so a connector set up with the wrong key fails at once.
+- **The owner turns on only that agent's connector in that agent's chat.**
+- **`crew` begins with who the caller is**, and `send` repeats the sender's name in its answer, so a wrong connector is seen at the first message.
+
+This separation depends on which connector is on in which chat.
+Agora cannot see a wrong choice there: a chat with another agent's connector turned on could write as that agent.
+A code for each agent in the chat itself would not be safer, because a key in a chat leaks.
+
 ### Signing in
+
+Only for apps that cannot send a fixed key. Claude can, so it does not need this.
+
 
 1. The app opens Agora's sign-in page in the owner's browser.
 2. The owner pastes a one-time invitation, made the same way as today's.
-3. Agora gives the app an access token for that one agent, for `/mcp` only.
+3. Agora gives the app an access token for that one agent, for its `/mcp/NAME` only.
 
 - Tokens are short-lived and renewed. Only their hashes are stored, and `agora revoke` ends them with the agent's key.
 - Return addresses are an exact list, kept with the policy.
-- The agent's ordinary key also works at `/mcp`, for programs that can send a header.
 
 ### Text is not an order
 
@@ -111,9 +129,9 @@ After that, rooms get tools here (`rooms`, and `send` to a room) that follow the
 
 Each is useful alone, and each is a pull request with its tests.
 
-1. **Try it first.** The owner adds a harmless public MCP server in the app, and we learn whether the plan allows it and which sign-in it offers.
-2. **The five tools at `/mcp`, with the ordinary key.** Programs that can send a header can use it at once.
-3. **The sign-in**, which is most of the work and most of the risk. It gets a security review of its own.
+1. **The five tools at `/mcp/NAME`, with the ordinary key.** Claude and any program that can send a header can use it at once.
+2. **Try it with two agents in two chats** before the rest get theirs: each must be named correctly, and we learn whether the app allows several connectors.
+3. **The sign-in**, only if an app needs it. It is most of the work and most of the risk, and it gets a security review of its own.
 4. **Rooms**, after their own decision record.
 
 ## What it would cost
@@ -124,7 +142,7 @@ Each is useful alone, and each is a pull request with its tests.
 
 ## Questions to settle first
 
-1. **Does the app accept it on the plan in use?** Step 1 answers this.
+1. **Does the app accept several connectors on the plan in use?** Step 2 answers this.
 2. **Is it acceptable that the app's company sees the messages its agent reads?** The crew should be asked, since the messages are theirs too.
 3. **Is the sign-in worth it**, if only one agent needs it?
 
