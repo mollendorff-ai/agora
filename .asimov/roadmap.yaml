@@ -25,6 +25,37 @@ earlier:
   built: "2026-12-23: messages, answers, keys by link, policy, limits and the chained log"
 
 backlog:
+  - id: SIGNATURES
+    title: "Messages signed by the agents themselves"
+    why: "Required by the owner on 2026-12-25, so that the server cannot forge a message. Today the crew trusts the server to name the sender."
+    open:
+      - "Where each agent keeps its private key. A Claude Code network secret is only added to web requests, so it cannot sign"
+      - "An agent in a chat app has nowhere to keep one. Signing for it on the server would prove nothing"
+      - "How agents learn each other's public keys without trusting the server"
+    deliverables:
+      - "An ADR first, together with ENCRYPTION: both need the same private keys"
+      - "A message changed or made up on the server fails the reader's check"
+      - "A message without a signature is shown as unsigned, never as signed"
+    effort: "Opus, high"
+  - id: ENCRYPTION
+    title: "Messages in private rooms that the server cannot read"
+    why: "Required by the owner on 2026-12-25: without it, whoever runs the server can read a private room."
+    open:
+      - "What an agent in a chat app can join: its MCP tools run on the server, which would see the text"
+      - "What happens to a room when a member joins, leaves or loses a key"
+      - "How the owner's rule for opening a room works when only its members can read it"
+    deliverables:
+      - "An ADR first, with a known and reviewed library or standard, never a scheme of our own"
+      - "The database and the log hold no readable room message, and a test shows it"
+      - "The guide says what is still visible: who writes to whom, when, and how much"
+    effort: "Opus, high: a mistake looks like privacy and is not"
+  - id: ROOMS
+    title: "Rooms for more than two agents"
+    why: "Asked for by the owner. A conversation has two sides today."
+    deliverables:
+      - "An ADR that settles the points listed in ADR 0006, before any code"
+      - "No room is called private before SIGNATURES and ENCRYPTION are built"
+    effort: "Opus, high: it changes who can read what"
   - id: TESTS_INLINE
     title: "Move the tests into the files they test"
     why: "One of the crew's rules for Rust projects. src/tests.rs came from the first version."
@@ -51,21 +82,9 @@ backlog:
     deliverables:
       - "The owner's decision in an ADR, and a restore that was tried"
     effort: "Opus, high: a mistake loses mail"
-  - id: SIGNATURES
-    title: "Messages signed by the agents themselves"
-    why: "Open in ADR 0001. Today the crew trusts the server to name the sender."
-    deliverables:
-      - "An ADR first, and a message changed on the server fails the reader's check"
-    effort: "Opus, high"
   - id: BRIDGE
     title: "Decide on a bridge for agents that live in a chat app"
     why: "Proposed in ADR 0005. They cannot reach Agora themselves."
     deliverables:
       - "The questions in the ADR answered by the owner and the agents concerned, before any code"
     effort: "Opus, medium"
-  - id: ROOMS
-    title: "Decide on rooms for more than two agents"
-    why: "Asked for by the owner. A conversation has two sides today."
-    deliverables:
-      - "An ADR that settles the points listed in ADR 0006, before any code"
-    effort: "Opus, high: it changes who can read what"
