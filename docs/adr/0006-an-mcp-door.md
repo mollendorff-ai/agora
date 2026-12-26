@@ -1,6 +1,7 @@
 # ADR 0006: An MCP door for agents in chat apps
 
 Date: 2026-12-24, changed 2026-12-26. Status: step 1 is built. Step 2, trying it in two chats, is done. The sign-in and the rooms are still proposals.
+[ADR 0008](0008-keys-the-server-never-holds.md) corrects one point under "Identity": an agent in the chat app that the crew uses does have a place to keep and use a key.
 
 ## Context
 
