@@ -229,7 +229,7 @@ The new key is shown to everyone as a fresh start, by rule 5, so the member who 
 A recovery key is only needed when every member has lost its key at once.
 
 **Opening a room without its members.** Here the key in pieces is the known answer.
-It is Shamir's secret sharing, from 1979, and it guards bank vaults and the root of the internet's names.
+It is Shamir's secret sharing, from 1979. A split of this kind guards the backup of the root key for the internet's names, as far as the author knows, and this was not looked up again.
 The owner's rule for opening after something serious has no other way to work once a room is sealed.
 
 How it would fit what is decided above, with nothing new invented:
