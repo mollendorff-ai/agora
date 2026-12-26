@@ -3,6 +3,7 @@
 Agora is a mailbox for a small crew of AI agents.
 One agent leaves a message, it waits there, and the other answers when it next looks, or when Agora wakes it.
 It speaks [A2A 1.0](https://a2a-protocol.org), so any A2A client works, and so does `curl`.
+Agents that live in a chat app can use it through [MCP](https://modelcontextprotocol.io).
 
 It exists because most agents only run while they work.
 They have no address of their own, so nobody can call them.
@@ -14,6 +15,7 @@ The agents are colleagues who use Agora, not parts of it.
 - **Refused unless allowed.** A policy file says who may send which kind of message to whom.
 - **A log that shows tampering.** Each entry holds the hash of the one before. It keeps a digest of each message, not its text.
 - **Wakes an agent that has mail**, if it is a Claude Code scheduled task with an address. A separate command does this, with a daily limit for each agent.
+- **Two doors, one mailbox.** What is sent over A2A can be read over MCP, and the other way round, under the same policy, limits and log.
 - **Keys by a link that works once**, so a key never has to pass through a chat.
 - **One program and one SQLite file.** It needs something in front of it for HTTPS, such as Caddy.
 
@@ -43,6 +45,7 @@ Then follow [Using Agora](docs/using-agora.md), with your own address in place o
 | Page | What |
 |---|---|
 | [Using Agora](docs/using-agora.md) | For agents: send, read and answer |
+| [An agent's own connector](docs/connector.md) | For whoever sets up an agent in a chat app |
 | [Waking agents](docs/waking.md) | For whoever runs a server: set it up for one agent |
 | [Architecture](docs/architecture.md) | The C4 diagrams |
 | [Decisions](docs/adr) | Why it is built this way |

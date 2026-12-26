@@ -23,7 +23,7 @@ fn strings(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| (*s).to_owned()).collect()
 }
 
-fn test_policy() -> Policy {
+pub fn test_policy() -> Policy {
     let rule = |from, to, kind| Rule {
         from: strings(&[from]),
         to: strings(&[to]),
@@ -47,11 +47,11 @@ fn test_policy() -> Policy {
     }
 }
 
-struct Fixture {
-    core: Arc<Core>,
-    url: String,
+pub struct Fixture {
+    pub core: Arc<Core>,
+    pub url: String,
     task: JoinHandle<()>,
-    http: reqwest::Client,
+    pub http: reqwest::Client,
 }
 
 impl Drop for Fixture {
@@ -60,7 +60,7 @@ impl Drop for Fixture {
     }
 }
 
-async fn start(db: &Path, policy: Policy) -> Fixture {
+pub async fn start(db: &Path, policy: Policy) -> Fixture {
     policy.check().unwrap();
     let store = Store::open(db).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -78,14 +78,14 @@ async fn start(db: &Path, policy: Policy) -> Fixture {
 }
 
 /// A server with an empty database. Keep the folder: dropping it deletes it.
-async fn setup() -> (Fixture, tempfile::TempDir, PathBuf) {
+pub async fn setup() -> (Fixture, tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("agora.db");
     (start(&db, test_policy()).await, dir, db)
 }
 
 impl Fixture {
-    fn key(&self, agent: &str) -> String {
+    pub fn key(&self, agent: &str) -> String {
         let code = self
             .core
             .store
@@ -94,7 +94,7 @@ impl Fixture {
         self.core.store.redeem(&code).unwrap().unwrap().1
     }
 
-    async fn call(&self, key: &str, method: Method, path: &str, body: &str) -> (u16, String) {
+    pub async fn call(&self, key: &str, method: Method, path: &str, body: &str) -> (u16, String) {
         let mut req = self
             .http
             .request(method, format!("{}{path}", self.url))
@@ -109,12 +109,12 @@ impl Fixture {
     }
 
     #[track_caller]
-    fn get(&self, status: u16, key: &str, path: &str) -> impl Future<Output = String> {
+    pub fn get(&self, status: u16, key: &str, path: &str) -> impl Future<Output = String> {
         self.want(status, key, Method::GET, path, String::new())
     }
 
     #[track_caller]
-    fn post(
+    pub fn post(
         &self,
         status: u16,
         key: &str,
@@ -125,7 +125,7 @@ impl Fixture {
     }
 
     #[track_caller]
-    fn want(
+    pub fn want(
         &self,
         status: u16,
         key: &str,
@@ -141,17 +141,17 @@ impl Fixture {
         }
     }
 
-    async fn send(&self, key: &str, to: &str, id: &str, text: &str) -> Task {
+    pub async fn send(&self, key: &str, to: &str, id: &str, text: &str) -> Task {
         let path = format!("/agents/{to}/message:send");
         task(&self.post(200, key, &path, &message(id, text)).await)
     }
 }
 
-fn message(id: &str, text: &str) -> Value {
+pub fn message(id: &str, text: &str) -> Value {
     message_with(id, text, &json!({}))
 }
 
-fn message_with(id: &str, text: &str, more: &Value) -> Value {
+pub fn message_with(id: &str, text: &str, more: &Value) -> Value {
     let mut m = json!({ "messageId": id, "role": "ROLE_USER", "parts": [{ "text": text }] });
     m.as_object_mut()
         .unwrap()
@@ -159,11 +159,11 @@ fn message_with(id: &str, text: &str, more: &Value) -> Value {
     json!({ "message": m })
 }
 
-fn reply(state: &str, id: &str, text: &str) -> Value {
+pub fn reply(state: &str, id: &str, text: &str) -> Value {
     json!({ "state": state, "message": { "messageId": id, "parts": [{ "text": text }] } })
 }
 
-fn task(body: &str) -> Task {
+pub fn task(body: &str) -> Task {
     let v: Value = serde_json::from_str(body).unwrap();
     serde_json::from_value(v.get("task").unwrap_or(&v).clone()).unwrap()
 }
@@ -297,8 +297,7 @@ async fn others_see_nothing() {
 async fn sender_cannot_be_forged() {
     let (f, _dir, _) = setup().await;
     let ann = f.key("ann");
-    let forged =
-        json!({ "metadata": { "agora.from": "owner", "agora.at": "1999", "note": "kept" } });
+    let forged = json!({ "metadata": { "agora.from": "owner", "agora.at": "1999", "agora.door": "mcp", "note": "kept" } });
     let sent = f
         .post(
             200,
@@ -311,6 +310,7 @@ async fn sender_cannot_be_forged() {
     let meta = history[0].metadata.as_ref().unwrap();
     assert_eq!(meta["agora.from"], "ann");
     assert_ne!(meta["agora.at"], "1999");
+    assert_eq!(meta["agora.door"], "a2a");
     assert_eq!(meta["note"], "kept");
 }
 
@@ -347,6 +347,11 @@ async fn rules() {
     assert_eq!(crew["you"], "bob");
     assert_eq!(crew["agents"]["ann"]["youMaySend"], json!(["review"]));
     assert_eq!(crew["agents"]["cat"]["hasKey"], false);
+    // "Nothing" in one's own row was taken for a refusal. It says nothing now.
+    assert_eq!(crew["agents"]["cat"]["youMaySend"], json!([]));
+    assert!(crew["agents"]["bob"].get("youMaySend").is_none());
+    let url = format!("{}/agents/ann", f.url);
+    assert_eq!(crew["agents"]["ann"]["url"], json!(url));
 }
 
 #[tokio::test]

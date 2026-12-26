@@ -2,6 +2,7 @@
 //! the agent it is for collects it.
 
 mod mailbox;
+mod mcp;
 mod policy;
 mod server;
 mod store;
@@ -11,6 +12,7 @@ mod wake;
 
 use clap::{Parser, Subcommand};
 use std::{error::Error, path::PathBuf, sync::Arc};
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[derive(Parser)]
 #[command(version = server::VERSION, about = "The crew's mailbox")]
@@ -114,9 +116,12 @@ async fn serve(
     url: String,
     listen: &str,
 ) -> Result<(), Box<dyn Error>> {
-    tracing_subscriber::fmt()
+    let lines = tracing_subscriber::fmt::layer()
         .without_time()
-        .with_ansi(false)
+        .with_ansi(false);
+    tracing_subscriber::registry()
+        .with(lines)
+        .with(mcp::log())
         .init();
     let listener = tokio::net::TcpListener::bind(listen).await?;
     let app = server::app(Arc::new(mailbox::Core { store, policy }), url);

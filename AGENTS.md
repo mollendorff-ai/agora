@@ -15,9 +15,9 @@ You may still talk and explain.
 3. **Tests are inline**, in a `#[cfg(test)] mod tests` in the file they test.
 4. **No source file over 1,500 lines**, tests included.
 5. **A bug fix starts with a test that fails without it.**
-6. **The A2A library is young**, so its versions are exact. An update is a deliberate change of its own.
+6. **The A2A and MCP libraries are young**, so their versions are exact. An update is a deliberate change of its own.
 
-Rules 1 and 3 are not met yet: coverage is at 89% of lines, and the tests are in one file, `src/tests.rs`.
+Rules 1 and 3 are not met yet: coverage is at 92% of lines, and the tests are in one file, `src/tests.rs`.
 The roadmap items `COVERAGE` and `TESTS_INLINE` close that.
 Until then, CI refuses anything below the floor in `.github/workflows/ci.yml`, and that floor only rises.
 
@@ -26,7 +26,7 @@ Until then, CI refuses anything below the floor in `.github/workflows/ci.yml`, a
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo llvm-cov --locked --fail-under-lines 89
+cargo llvm-cov --locked --fail-under-lines 92
 ```
 
 ## What never goes in this repository

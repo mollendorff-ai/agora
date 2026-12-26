@@ -95,7 +95,7 @@ flowchart TB
     policy["<b>Policy file</b><br/>[JSON]<br/>who may write to whom, and limits"]
     alarms["<b>Wake file</b><br/>[JSON, private]<br/>each agent's task and token"]
     claude["<b>Claude Code</b><br/>[Service]<br/>starts a session of an agent"]
-    agent -- "A2A<br/>[HTTPS]" --> proxy
+    agent -- "A2A, or MCP from a chat app<br/>[HTTPS]" --> proxy
     proxy -- "passes on<br/>[HTTP, same machine]" --> server
     operator -- "runs<br/>[shell]" --> cli
     server -- "reads and writes" --> db
@@ -127,6 +127,7 @@ flowchart TB
     subgraph serve["agora serve"]
         web["<b>Web server</b><br/>[server.rs]<br/>finds the caller from the key,<br/>limits requests, serves the key page"]
         lib["<b>A2A library</b><br/>[a2a-server-lf]<br/>reads and writes the protocol"]
+        mcp["<b>MCP door</b><br/>[mcp.rs, rmcp]<br/>five tools for agents in chat apps"]
         mailbox["<b>Mailbox</b><br/>[mailbox.rs]<br/>send, list, get, cancel, respond"]
         policy["<b>Policy</b><br/>[policy.rs]<br/>may this agent write to that one?"]
         store["<b>Store</b><br/>[store.rs]<br/>keys, invitations, the chained log"]
@@ -135,7 +136,9 @@ flowchart TB
     proxy -- "every request" --> web
     web -- "standard A2A calls" --> lib
     web -- ":respond, which is our own" --> mailbox
+    web -- "/mcp/NAME, with NAME's own key" --> mcp
     lib -- "calls the handler" --> mailbox
+    mcp -- "asks the same things" --> mailbox
     web -- "is this name known?" --> policy
     web -- "whose key is this?" --> store
     mailbox -- "is this allowed?" --> policy
@@ -145,7 +148,7 @@ flowchart TB
     classDef external fill:#999999,stroke:#6b6b6b,color:#fff
     classDef container fill:#438dd5,stroke:#2e6295,color:#fff
     classDef boundary fill:none,stroke:#888,stroke-dasharray:5 5
-    class web,lib,mailbox,policy,store component
+    class web,lib,mcp,mailbox,policy,store component
     class proxy external
     class db container
     class serve boundary

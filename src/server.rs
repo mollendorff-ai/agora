@@ -1,6 +1,9 @@
 //! The web server: who is calling, the pages, and the way to the mailbox.
 
-use crate::mailbox::{CALL, Call, Core, Mailbox, Response as Answer};
+use crate::{
+    mailbox::{A2A, CALL, Call, Core, Mailbox, Response as Answer},
+    mcp,
+};
 use a2a::{
     A2AError, AgentCapabilities, AgentCard, AgentInterface, AgentSkill, HttpAuthSecurityScheme,
     SecurityScheme, TRANSPORT_PROTOCOL_HTTP_JSON, TRANSPORT_PROTOCOL_JSONRPC, error_reason,
@@ -15,9 +18,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -201,6 +204,15 @@ impl Server {
         if path == "/agents" && parts.method == Method::GET {
             return self.agents(caller).await;
         }
+        if let Some(name) = path.strip_prefix("/mcp/") {
+            // A connector set up with another agent's key fails here, at once.
+            if name != caller || !self.core.policy.is_agent(caller) {
+                let why = format!("this key is not for {name:?}");
+                return fail(StatusCode::FORBIDDEN, "PERMISSION_DENIED", &why);
+            }
+            let req = Request::from_parts(parts, Body::from(body));
+            return mcp::answer(self.core.clone(), caller, self.host(), req).await;
+        }
         let (mailbox, rest) = match path.strip_prefix("/agents/") {
             None => (None, path.as_str()),
             Some(tail) => {
@@ -221,6 +233,7 @@ impl Server {
         let call = Call {
             caller: caller.to_owned(),
             mailbox: mailbox.clone(),
+            door: A2A,
             denied: Arc::default(),
         };
         let denied = call.denied.clone();
@@ -282,33 +295,20 @@ impl Server {
 
     /// Lists the crew and says whom the caller may write to.
     async fn agents(&self, caller: &str) -> Response {
-        let keys = match self.blocking(|c| c.store.keys()).await {
-            Ok(keys) => keys,
+        let name = caller.to_owned();
+        let mut agents = match self.blocking(move |c| c.crew(&name)).await {
+            Ok(agents) => agents,
             Err(response) => return response,
         };
-        let policy = &self.core.policy;
-        let agents: BTreeMap<&String, Value> = policy
-            .agents
-            .iter()
-            .map(|(name, info)| {
-                let mut kinds: Vec<&String> = policy
-                    .rules
-                    .iter()
-                    .flat_map(|r| &r.kinds)
-                    .filter(|k| policy.allows(caller, name, k))
-                    .collect();
-                kinds.sort();
-                kinds.dedup();
-                let entry = json!({
-                    "description": info.description,
-                    "url": format!("{}/agents/{name}", self.url),
-                    "hasKey": keys.iter().any(|(n, _)| n == name),
-                    "youMaySend": kinds,
-                });
-                (name, entry)
-            })
-            .collect();
+        for (name, row) in &mut agents {
+            row["url"] = format!("{}/agents/{name}", self.url).into();
+        }
         Json(json!({ "you": caller, "agents": agents })).into_response()
+    }
+
+    /// The public address without `https://`.
+    fn host(&self) -> &str {
+        self.url.split("//").last().unwrap_or_default()
     }
 
     fn card(&self, name: Option<&str>) -> AgentCard {
@@ -401,7 +401,7 @@ async fn enroll(State(s): Shared, Path(code): Path<String>, req: Request) -> Res
         })
         .await;
     let nonce = crate::store::secret("");
-    let host = s.url.split("//").last().unwrap_or_default();
+    let host = s.host();
     let (status, body) = match found {
         // Names come from the policy and keys from us, so neither can hold HTML.
         Ok(Some((agent, Some(token)))) => (

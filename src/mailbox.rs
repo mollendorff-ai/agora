@@ -3,7 +3,7 @@
 //! `respond`, which is the one operation that A2A itself does not have.
 
 use crate::{
-    policy::{Policy, is_name},
+    policy::{AgentInfo, Policy, is_name},
     store::{Event, Store, record},
 };
 use a2a::{
@@ -21,9 +21,9 @@ use chrono::DateTime;
 use futures::stream::BoxStream;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, types::Value as Sql};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, OnceLock},
 };
 
@@ -34,10 +34,15 @@ pub struct Call {
     pub caller: String,
     /// Whose mailbox was addressed, or nothing for all of Agora.
     pub mailbox: Option<String>,
+    /// Which way the request came in: `A2A` or `MCP`.
+    pub door: &'static str,
     /// Why this was forbidden, if it was. The library has no such error and
     /// would answer 500, so the server turns it into a 403.
     pub denied: Arc<OnceLock<String>>,
 }
+
+pub const A2A: &str = "a2a";
+pub const MCP: &str = "mcp";
 
 tokio::task_local! {
     /// The library hands headers to the handler, and a client controls those.
@@ -107,11 +112,11 @@ pub struct Response {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Reply {
-    message_id: String,
-    context_id: Option<String>,
-    task_id: Option<String>,
-    parts: Vec<Part>,
-    metadata: Option<HashMap<String, Value>>,
+    pub message_id: String,
+    pub context_id: Option<String>,
+    pub task_id: Option<String>,
+    pub parts: Vec<Part>,
+    pub metadata: Option<HashMap<String, Value>>,
 }
 
 struct TaskRow {
@@ -124,7 +129,30 @@ struct TaskRow {
     updated: i64,
 }
 
+impl TaskRow {
+    /// The task as A2A shows it, without its messages.
+    fn empty(&self) -> Task {
+        Task {
+            id: self.id.clone(),
+            context_id: self.context.clone(),
+            status: TaskStatus {
+                state: self.state.clone(),
+                message: None,
+                timestamp: DateTime::from_timestamp_millis(self.updated),
+            },
+            artifacts: None,
+            history: None,
+            metadata: Some(HashMap::from([
+                (format!("{OWN}from"), self.sender.clone().into()),
+                (format!("{OWN}to"), self.receiver.clone().into()),
+                (format!("{OWN}kind"), self.kind.clone().into()),
+            ])),
+        }
+    }
+}
+
 const COLUMNS: &str = "id, context, sender, receiver, kind, state, updated";
+const NEWEST: &str = "updated DESC, id DESC";
 
 fn task_row(r: &Row) -> rusqlite::Result<TaskRow> {
     let state: String = r.get(5)?;
@@ -150,15 +178,70 @@ fn state_name(state: &TaskState) -> String {
 
 /// What one log entry adds to a task.
 #[derive(Deserialize, Serialize)]
-struct Content {
-    message: Message,
+pub struct Content {
+    pub message: Message,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    artifacts: Vec<Artifact>,
+    pub artifacts: Vec<Artifact>,
+}
+
+impl Content {
+    /// Reads a stored entry, and writes on it who sent it and when.
+    fn stored(raw: &str, author: &str, at: i64) -> Outcome<Self> {
+        let mut content: Self = serde_json::from_str(raw)?;
+        let at = DateTime::from_timestamp_millis(at).unwrap_or_default();
+        let at = at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let meta = content.message.metadata.get_or_insert_default();
+        meta.insert(format!("{OWN}from"), author.into());
+        meta.insert(format!("{OWN}at"), at.into());
+        Ok(content)
+    }
+}
+
+/// Mail for one agent. The numbers count all of it, also what is left out.
+pub struct Inbox {
+    /// Sent to this agent, and not taken yet. Oldest first.
+    pub waiting: (i32, Vec<Task>),
+    /// Taken by this agent, and not answered yet.
+    pub taken: (i32, Vec<Task>),
+    /// Sent by this agent, and answered. Newest first.
+    pub answers: (i32, Vec<Task>),
+}
+
+/// A condition in SQL, with its values.
+#[derive(Clone)]
+struct Filter {
+    sql: String,
+    args: Vec<Sql>,
+}
+
+impl Filter {
+    fn add(&mut self, condition: &str, values: impl IntoIterator<Item = Sql>) {
+        self.sql.push_str(" AND ");
+        self.sql.push_str(condition);
+        self.args.extend(values);
+    }
+
+    fn count(&self, db: &Connection) -> rusqlite::Result<i32> {
+        db.query_row(
+            &format!("SELECT count(*) FROM tasks WHERE {}", self.sql),
+            rusqlite::params_from_iter(&self.args),
+            |r| r.get(0),
+        )
+    }
+
+    fn tasks(&self, db: &Connection, order: &str, limit: i32) -> rusqlite::Result<Vec<TaskRow>> {
+        db.prepare(&format!(
+            "SELECT {COLUMNS} FROM tasks WHERE {} ORDER BY {order} LIMIT {limit}",
+            self.sql
+        ))?
+        .query_map(rusqlite::params_from_iter(&self.args), task_row)?
+        .collect()
+    }
 }
 
 /// Agora's own facts about a task or a message start with this. They are
 /// removed from what agents send, so nobody can forge them.
-const OWN: &str = "agora.";
+pub const OWN: &str = "agora.";
 
 fn clean(metadata: &mut Option<HashMap<String, Value>>) {
     if let Some(m) = metadata {
@@ -192,7 +275,8 @@ fn check_parts(parts: &mut [Part]) -> Outcome<()> {
     Ok(())
 }
 
-fn check_message(msg: &mut Message) -> Outcome<()> {
+/// Checks a message, and writes on it which door it came through.
+fn check_message(msg: &mut Message, door: &str) -> Outcome<()> {
     // The wire format writes an absent id as an empty one.
     msg.context_id = msg.context_id.take().filter(|c| !c.is_empty());
     msg.task_id = msg.task_id.take().filter(|t| !t.is_empty());
@@ -203,6 +287,8 @@ fn check_message(msg: &mut Message) -> Outcome<()> {
         return invalid("contextId is not valid");
     }
     clean(&mut msg.metadata);
+    let meta = msg.metadata.get_or_insert_default();
+    meta.insert(format!("{OWN}door"), door.into());
     check_parts(&mut msg.parts)
 }
 
@@ -214,6 +300,93 @@ pub struct Core {
 
 impl Core {
     // --- Reading
+
+    /// Everyone in the crew, and what the caller may send to each. There is
+    /// nothing about sending in the caller's own row: an empty list there was
+    /// taken for a refusal.
+    pub fn crew(&self, caller: &str) -> rusqlite::Result<BTreeMap<String, Value>> {
+        let keys = self.store.keys()?;
+        let policy = &self.policy;
+        let row = |(name, info): (&String, &AgentInfo)| {
+            let mut row = json!({
+                "description": info.description,
+                "hasKey": keys.iter().any(|(n, _)| n == name),
+            });
+            if name != caller {
+                let kinds: BTreeSet<&String> = policy
+                    .rules
+                    .iter()
+                    .flat_map(|r| &r.kinds)
+                    .filter(|k| policy.allows(caller, name, k))
+                    .collect();
+                row["youMaySend"] = json!(kinds);
+            }
+            (name.clone(), row)
+        };
+        Ok(policy.agents.iter().map(row).collect())
+    }
+
+    /// What this caller may see at all: an observer sees everything, and an
+    /// agent sees what it sent or received.
+    fn visible(&self, call: &Call) -> Filter {
+        let mut filter = Filter {
+            sql: "1".into(),
+            args: vec![],
+        };
+        if !self.policy.is_observer(&call.caller) {
+            let me = || Sql::from(call.caller.clone());
+            filter.add("(sender = ? OR receiver = ?)", [me(), me()]);
+        }
+        if let Some(mailbox) = &call.mailbox {
+            filter.add("receiver = ?", [mailbox.clone().into()]);
+        }
+        filter
+    }
+
+    /// The caller's mail, at most `limit` tasks of each sort.
+    pub fn inbox(&self, call: &Call, limit: i32) -> Outcome<Inbox> {
+        use TaskState::{Completed, Failed, InputRequired, Rejected, Submitted, Working};
+        self.store.read(|db| {
+            let sort = |side: &str, states: &[TaskState], order: &str| {
+                let mut filter = self.visible(call);
+                filter.add(side, [call.caller.clone().into()]);
+                let marks = vec!["?"; states.len()].join(",");
+                let states = states.iter().map(|s| state_name(s).into());
+                filter.add(&format!("state IN ({marks})"), states);
+                let tasks = filter.tasks(db, order, limit)?;
+                let tasks = tasks.iter().map(|t| Self::task(db, t, None, true));
+                Ok::<_, Refusal>((filter.count(db)?, tasks.collect::<Outcome<_>>()?))
+            };
+            let answered = [Completed, Failed, Rejected, InputRequired];
+            Ok(Inbox {
+                waiting: sort("receiver = ?", &[Submitted], "updated, id")?,
+                taken: sort("receiver = ?", &[Working], NEWEST)?,
+                answers: sort("sender = ?", &answered, NEWEST)?,
+            })
+        })
+    }
+
+    /// Every message of a conversation that the caller may see, oldest first,
+    /// each with its task. Someone else's conversation looks the same as one
+    /// that does not exist: empty.
+    pub fn thread(&self, call: &Call, context: &str) -> Outcome<Vec<(Task, Content)>> {
+        let mut filter = self.visible(call);
+        filter.add("context = ?", [context.to_owned().into()]);
+        self.store.read(|db| {
+            let mut query = db.prepare(&format!(
+                "SELECT {COLUMNS}, author, content, at FROM entries JOIN log USING (seq) JOIN tasks ON tasks.id = entries.task WHERE {} ORDER BY seq",
+                filter.sql
+            ))?;
+            let mut rows = query.query(rusqlite::params_from_iter(filter.args))?;
+            let mut messages = Vec::new();
+            while let Some(r) = rows.next()? {
+                let (raw, author): (String, String) = (r.get("content")?, r.get("author")?);
+                let entry = Content::stored(&raw, &author, r.get("at")?)?;
+                messages.push((task_row(r)?.empty(), entry));
+            }
+            Ok(messages)
+        })
+    }
 
     /// Loads a task that the caller may see. Someone else's task looks the
     /// same as a task that does not exist.
@@ -243,14 +416,7 @@ impl Core {
         let (mut messages, mut made, mut answer) = (Vec::new(), Vec::new(), None);
         while let Some(r) = rows.next()? {
             let author: String = r.get(0)?;
-            let mut content: Content = serde_json::from_str(&r.get::<_, String>(1)?)?;
-            let at = DateTime::from_timestamp_millis(r.get(2)?).unwrap_or_default();
-            let meta = content.message.metadata.get_or_insert_default();
-            meta.insert(format!("{OWN}from"), author.clone().into());
-            meta.insert(
-                format!("{OWN}at"),
-                at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true).into(),
-            );
+            let mut content = Content::stored(&r.get::<_, String>(1)?, &author, r.get(2)?)?;
             made.append(&mut content.artifacts);
             if author == t.receiver {
                 answer = Some(content.message.clone());
@@ -261,22 +427,11 @@ impl Core {
             let keep = usize::try_from(n).unwrap_or(0).min(messages.len());
             messages.drain(..messages.len() - keep);
         }
-        Ok(Task {
-            id: t.id.clone(),
-            context_id: t.context.clone(),
-            status: TaskStatus {
-                state: t.state.clone(),
-                message: answer,
-                timestamp: DateTime::from_timestamp_millis(t.updated),
-            },
-            artifacts: (artifacts && !made.is_empty()).then_some(made),
-            history: Some(messages),
-            metadata: Some(HashMap::from([
-                (format!("{OWN}from"), t.sender.clone().into()),
-                (format!("{OWN}to"), t.receiver.clone().into()),
-                (format!("{OWN}kind"), t.kind.clone().into()),
-            ])),
-        })
+        let mut task = t.empty();
+        task.status.message = answer;
+        task.artifacts = (artifacts && !made.is_empty()).then_some(made);
+        task.history = Some(messages);
+        Ok(task)
     }
 
     pub fn get(&self, call: &Call, req: &GetTaskRequest) -> Outcome<Task> {
@@ -291,30 +446,17 @@ impl Core {
         if !(1..=100).contains(&size) {
             return invalid("pageSize must be from 1 to 100");
         }
-        let mut filter = String::from("1");
-        let mut args: Vec<Sql> = Vec::new();
-        let mut add = |condition: &str, values: Vec<Sql>| {
-            filter.push_str(" AND ");
-            filter.push_str(condition);
-            args.extend(values);
-        };
-        if !self.policy.is_observer(&call.caller) {
-            let me = || Sql::from(call.caller.clone());
-            add("(sender = ? OR receiver = ?)", vec![me(), me()]);
-        }
-        if let Some(mailbox) = &call.mailbox {
-            add("receiver = ?", vec![mailbox.clone().into()]);
-        }
+        let mut filter = self.visible(call);
         if let Some(context) = req.context_id.filter(|c| !c.is_empty()) {
-            add("context = ?", vec![context.into()]);
+            filter.add("context = ?", [context.into()]);
         }
         if let Some(state) = req.status.filter(|s| *s != TaskState::Unspecified) {
-            add("state = ?", vec![state_name(&state).into()]);
+            filter.add("state = ?", [state_name(&state).into()]);
         }
         if let Some(after) = req.status_timestamp_after {
-            add("updated >= ?", vec![after.timestamp_millis().into()]);
+            filter.add("updated >= ?", [after.timestamp_millis().into()]);
         }
-        let counted = (filter.clone(), args.clone());
+        let all = filter.clone();
         if let Some(token) = req.page_token.filter(|t| !t.is_empty()) {
             let cursor = URL_SAFE_NO_PAD
                 .decode(token)
@@ -327,27 +469,18 @@ impl Core {
             let Some((at, id)) = parsed else {
                 return invalid("pageToken is not valid");
             };
-            filter.push_str(" AND (updated, id) < (?, ?)");
-            args.extend([at.into(), id.into()]);
+            filter.add("(updated, id) < (?, ?)", [at.into(), id.into()]);
         }
-        args.push(i64::from(size + 1).into());
         let page_len = size.unsigned_abs() as usize;
 
         self.store.read(|db| {
-            let total_size = db.query_row(
-                &format!("SELECT count(*) FROM tasks WHERE {}", counted.0),
-                rusqlite::params_from_iter(counted.1),
-                |r| r.get(0),
-            )?;
-            let mut found = db
-                .prepare(&format!("SELECT {COLUMNS} FROM tasks WHERE {filter} ORDER BY updated DESC, id DESC LIMIT ?"))?
-                .query_map(rusqlite::params_from_iter(args), task_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut found = filter.tasks(db, NEWEST, size + 1)?;
             let mut next_page_token = String::new();
             if found.len() > page_len {
                 found.truncate(page_len);
                 if let Some(last) = found.last() {
-                    next_page_token = URL_SAFE_NO_PAD.encode(format!("{} {}", last.updated, last.id));
+                    next_page_token =
+                        URL_SAFE_NO_PAD.encode(format!("{} {}", last.updated, last.id));
                 }
             }
             let with_artifacts = req.include_artifacts.unwrap_or(false);
@@ -355,7 +488,12 @@ impl Core {
                 .iter()
                 .map(|t| Self::task(db, t, req.history_length, with_artifacts))
                 .collect::<Outcome<Vec<_>>>()?;
-            Ok(ListTasksResponse { tasks, next_page_token, page_size: size, total_size })
+            Ok(ListTasksResponse {
+                tasks,
+                next_page_token,
+                page_size: size,
+                total_size: all.count(db)?,
+            })
         })
     }
 
@@ -460,7 +598,7 @@ impl Core {
         }
         let history = config.and_then(|c| c.history_length);
         let mut msg = req.message;
-        check_message(&mut msg)?;
+        check_message(&mut msg, call.door)?;
         let kind = match msg.metadata.as_ref().and_then(|m| m.get("kind")) {
             None => "message",
             Some(Value::String(k)) if is_name(k) => k,
@@ -574,7 +712,7 @@ impl Core {
                 metadata: r.metadata,
                 ..Message::new(Role::Agent, vec![])
             };
-            check_message(&mut msg)?;
+            check_message(&mut msg, call.door)?;
             message = Some(msg);
         } else if req.state != Working || !artifacts.is_empty() {
             return invalid("a message is needed, except to take a task with TASK_STATE_WORKING");

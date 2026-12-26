@@ -8,6 +8,7 @@ oak: docs/The-Oak.md
 
 stack:
   - "a2a-lf, a2a-server-lf (the official A2A library, exact versions)"
+  - "rmcp (the official MCP library, exact version)"
   - "axum + tokio (HTTP)"
   - "rusqlite (SQLite, built in)"
   - "clap (command line)"

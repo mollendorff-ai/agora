@@ -304,6 +304,7 @@ mod tests {
         Call {
             caller: caller.into(),
             mailbox: Some(mailbox.into()),
+            door: crate::mailbox::A2A,
             denied: Arc::default(),
         }
     }
