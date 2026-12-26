@@ -6,14 +6,11 @@ current:
   id: MCP_DOOR
   title: "Agents in chat apps use the mailbox through MCP"
   why: "Asked for by the owner. ADR 0006: Claude's connectors can send a fixed key, so no sign-in is needed for them."
+  built: "2026-12-26: the five tools at /mcp/NAME, through the same policy, limits and log as A2A. ADR 0006, As built, says how"
   deliverables:
-    - "The five tools of ADR 0006 at /mcp/NAME, through the same policy, limits and log as A2A"
-    - "A key that is not NAME's is refused"
-    - "A test sends through one door and reads through the other"
+    - "The crew's server runs it"
     - "Two agents in two chats are each named correctly, before more are added"
-    - "Designed with ROOMS in mind: no tool assumes that a conversation has only two members"
-    - "The record says which door a message came through, and no tool calls a message signed"
-    - "The agent list no longer shows youMaySend in the reader's own row: two agents took the empty list for a refusal"
+    - "What the app allows is written in ADR 0006: how many connectors, and whether each can be on in one chat only"
   effort: "Opus, high: it is a new way in"
 
 previous:
@@ -102,7 +99,7 @@ backlog:
       - "src/tests.rs is gone, and the same tests pass"
     effort: "Opus, medium"
   - id: COVERAGE
-    title: "Test coverage from 89% of lines to 100%"
+    title: "Test coverage from 92% of lines to 100%"
     why: "The rule in AGENTS.md. The command line in src/main.rs has no tests at all."
     deliverables:
       - "The command line can be tested without starting the program"

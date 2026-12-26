@@ -25,4 +25,4 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo install cargo-llvm-cov --version 0.9.4 --locked
       - name: Test, with coverage
-        run: cargo llvm-cov --locked --fail-under-lines 89 # this floor only rises
+        run: cargo llvm-cov --locked --fail-under-lines 92 # this floor only rises

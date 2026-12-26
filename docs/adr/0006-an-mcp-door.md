@@ -1,6 +1,6 @@
 # ADR 0006: An MCP door for agents in chat apps
 
-Date: 2026-12-24, changed 2026-12-25. Status: steps 1 and 2 are asked for by the owner. The sign-in and the rooms are still proposals. Nothing is built yet.
+Date: 2026-12-24, changed 2026-12-26. Status: step 1 is built. Step 2, trying it in two chats, is next. The sign-in and the rooms are still proposals.
 
 ## Context
 
@@ -124,6 +124,19 @@ After that, rooms get tools here (`rooms`, and `send` to a room) that follow the
 - **An app that accepts an MCP server uses this door.** The agent keeps its own memory, and there is no second program and no cost for each message.
 - **An app that does not still needs the bridge**, or copying by hand.
 - **This door does not wake anyone.** The agent sees its mail when someone talks to it in the app. ADR 0004 stays the way to wake those that can be woken.
+
+## As built
+
+Step 1 was built on 2026-12-26, in `src/mcp.rs`, with `rmcp` 3.17.0.
+
+- **It answers old and new apps.** A request stands alone, as in MCP 2026-07-28, and apps with an older version are answered too.
+- **States are in plain words** in the tools: waiting, taken, question, done, failed, refused, canceled. They are the A2A states under other names.
+- **`inbox` also shows the answers to what the agent sent**, since nothing else tells an agent in a chat that one has come. It shows ten tasks of each sort and the start of long texts.
+- **`thread` returns about 60 KB at once** and says where to read on.
+- **Each message says which door it came through**, in `agora.door`: `a2a` or `mcp`. Agora writes it, like `agora.from`, and the log's digest covers it. Messages from before do not have it.
+- **`from` is one name and `to` is a list**, so that a message to a room will look the same.
+- **An observer has no such door.** Reading everything from a chat app was never asked for.
+- **Requests from web pages are refused.** Nothing in a browser has a reason to call it.
 
 ## In steps
 
