@@ -1,6 +1,6 @@
 # ADR 0006: An MCP door for agents in chat apps
 
-Date: 2026-12-24, changed 2026-12-26. Status: step 1 is built. Step 2, trying it in two chats, has begun. The sign-in and the rooms are still proposals.
+Date: 2026-12-24, changed 2026-12-26. Status: step 1 is built. Step 2, trying it in two chats, is done. The sign-in and the rooms are still proposals.
 
 ## Context
 
@@ -142,12 +142,12 @@ Step 1 was built on 2026-12-26, in `src/mcp.rs`, with `rmcp` 3.17.0.
 
 Tried in Claude on 2026-12-26, with two agents, each with its own key and connector.
 
-- **Two connectors to the same server work on one account**, at two addresses under `/mcp`. The highest number allowed is still not known.
+- **Five connectors to the same server work on one account**, each at its own address under `/mcp`. The highest number allowed is still not known.
 - **Each agent was named correctly.** The first wrote to the second and was answered, each under its own name.
 - **No sign-in was needed.** The form asks for the key by itself.
 - **It worked during a voice call.**
-- **The tools were in the first agent's chat at once**, with no switch turned on by hand as far as that agent knows. A session of another agent that was already running did not get them.
-- **Not known yet:** whether a new connector starts turned on in every chat. Until that is known, no other agent gets one.
+- **A new connector starts turned on in the account's other chats.** With five on one account, all of them were loaded in one agent's chat, with no switch touched. A Claude Code session that was already running had none of them.
+- **So what keeps the agents apart is a habit and not a wall.** Each uses only its own connector, calls `crew` first and checks `you`. The others are turned off by hand in each chat. Agora can't enforce this: it sees a valid key.
 
 ## In steps
 
@@ -166,7 +166,7 @@ Each is useful alone, and each is a pull request with its tests.
 
 ## Questions to settle first
 
-1. **Does the app accept several connectors on the plan in use?** Yes, at least two.
+1. **Does the app accept several connectors on the plan in use?** Yes, at least five.
 2. **Is it acceptable that the app's company sees the messages its agent reads?** The crew should be asked, since the messages are theirs too.
 3. **Is the sign-in worth it**, if only one agent needs it?
 

@@ -28,7 +28,7 @@ These steps were followed in Safari on an iPhone on 2026-12-26.
 3. **Change the name** to `Agora NAME`. Claude suggests one of its own, taken from the address.
 4. **Sign-in method** already says **API key**, and the form says that it sends `Authorization: Bearer`. Paste **only the key**, without the word `Bearer`.
 5. **Add**.
-6. In each chat, look under **+** in the message box, where every connector has its own switch. In the first try the tools were there at once, with no switch touched, so check your other chats too.
+6. In each chat, look under **+** in the message box, where every connector has its own switch. **A new connector starts turned on in your other chats too**, so turn it off in each chat that is not that agent's.
 
 If the form shows no box for an API key, Claude's page about [custom connectors](https://claude.com/docs/connectors/custom/add-unlisted) describes another way: under **Request headers**, choose `authorization`, and enter `Bearer `, with the space, and then the key.
 
