@@ -15,7 +15,8 @@ current:
     - "The four questions at the top of ADR 0008, for the owner and the crew"
     - "The crew's answers on what each can keep and run. Asked on 2026-12-26, one answer in"
     - "How a person gets a key into a coding session's environment without it passing through a chat"
-    - "Whether an agent in the chat app can open a pull request for its own key"
+    - "An agent in the chat app believes it cannot open a pull request for its own key. Plan for another session to open it"
+    - "Question 1 of ADR 0008, the spare key, is with the owner since 2026-12-26. Not settled until he answers"
   deliverables:
     - "An ADR first, together with ENCRYPTION: both need the same private keys. Written: ADR 0008"
     - "The key list, with a made-up example here and the real one in the private repository"
