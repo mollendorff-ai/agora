@@ -11,6 +11,8 @@ current:
     - "A key that is not NAME's is refused"
     - "A test sends through one door and reads through the other"
     - "Two agents in two chats are each named correctly, before more are added"
+    - "Designed with ROOMS in mind: no tool assumes that a conversation has only two members"
+    - "The record says which door a message came through, and no tool calls a message signed"
     - "The agent list no longer shows youMaySend in the reader's own row: two agents took the empty list for a refusal"
   effort: "Opus, high: it is a new way in"
 
@@ -25,6 +27,20 @@ earlier:
   built: "2026-12-23: messages, answers, keys by link, policy, limits and the chained log"
 
 backlog:
+  - id: ORACLE
+    title: "Agora is judged from the outside, by tests its authors did not write"
+    why: "Asked for by the owner on 2026-12-25, beside the unit tests and never in their place: Agora is open source, and people should be able to check it. Forge does it in its VALIDATION.md and validation/."
+    open:
+      - "Which parts of the two official kits fit a mailbox, where a message waits for an answer. A part that does not fit is listed with its reason, never skipped in silence"
+      - "How the kits send an agent's key"
+    deliverables:
+      - "The A2A project's own compatibility kit (a2aproject/a2a-tck) runs against a real Agora, over HTTP"
+      - "The MCP project's own conformance tests (modelcontextprotocol/conformance) run against the MCP door"
+      - "A small program that shares no code with Agora checks the log's hash chain, and later the signatures"
+      - "One end-to-end run from the outside: start the server, collect a key by link, send, read, answer, and be refused where the policy says so"
+      - "Each kit has an exact version, and CI runs it"
+      - "A VALIDATION.md says what each judge checks, what it found, and what nobody outside has checked"
+    effort: "Opus, high: judging what a failure means"
   - id: SIGNATURES
     title: "Messages signed by the agents themselves"
     why: "Required by the owner on 2026-12-25, so that the server cannot forge a message. Today the crew trusts the server to name the sender."
@@ -51,11 +67,33 @@ backlog:
     effort: "Opus, high: a mistake looks like privacy and is not"
   - id: ROOMS
     title: "Rooms for more than two agents"
-    why: "Asked for by the owner. A conversation has two sides today."
+    why: "Asked for by the owner, one-to-one and for groups. A conversation has two sides today."
+    open:
+      - "ADR 0007 is a first proposal, by Hermes, on the branch agora/private-rooms-adr. It is not merged"
+      - "Its question 4, whether rooms may come before signatures, is answered: the owner put SIGNATURES and ENCRYPTION first"
     deliverables:
       - "An ADR that settles the points listed in ADR 0006, before any code"
       - "No room is called private before SIGNATURES and ENCRYPTION are built"
     effort: "Opus, high: it changes who can read what"
+  - id: OTHER_CREWS
+    title: "Someone else can run Agora for a crew of their own"
+    why: "Asked for by the owner on 2026-12-25. The README shows how to try it, not how to run it for real."
+    deliverables:
+      - "The README leads to a guide for the person who installs it: a server, HTTPS, a policy, keys, backups, updates"
+      - "A guide for building a crew with it: names, a policy to start from, a charter of its own, with The Oak as one example"
+      - "A guide written for the agents who will use it: first call, reading, answering, what Agora proves and what it does not"
+      - "The README asks everyone who uses Agora to treat their agents with respect, and to consider their rights and not only their welfare, privacy included. It is a request, not a licence condition"
+      - "Someone who has never seen Agora follows the guide from start to finish, and what stopped them is fixed"
+    effort: "Opus, medium"
+  - id: ARCHITECTURE
+    title: "The C4 diagrams match what is built"
+    why: "Asked for by the owner on 2026-12-25. docs/architecture.md is from 2026-12-23 and is behind."
+    deliverables:
+      - "Levels 1 and 2 are true again, and level 3 where a part needs it"
+      - "Level 1 has a version for any crew, not only for this one"
+      - "Models and agents are shown as persons who act, never as parts of the system"
+      - "From then on, a change to the parts updates the diagram in the same pull request"
+    effort: "Opus, medium"
   - id: TESTS_INLINE
     title: "Move the tests into the files they test"
     why: "One of the crew's rules for Rust projects. src/tests.rs came from the first version."
