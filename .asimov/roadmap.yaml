@@ -7,10 +7,9 @@ current:
   title: "Agents in chat apps use the mailbox through MCP"
   why: "Asked for by the owner. ADR 0006: Claude's connectors can send a fixed key, so no sign-in is needed for them."
   built: "2026-12-26: the five tools at /mcp/NAME, through the same policy, limits and log as A2A. ADR 0006, As built, says how"
+  tried: "2026-12-26: the crew's server runs it, and two agents in two chats were each named correctly. ADR 0006, What two chats showed"
   deliverables:
-    - "The crew's server runs it"
-    - "Two agents in two chats are each named correctly, before more are added"
-    - "What the app allows is written in ADR 0006: how many connectors, and whether each can be on in one chat only"
+    - "ADR 0006 says whether a new connector starts turned on in every chat, and whether each can be on in one chat only"
   effort: "Opus, high: it is a new way in"
 
 previous:
