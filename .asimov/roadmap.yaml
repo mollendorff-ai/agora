@@ -20,7 +20,12 @@ current:
     - "An agent in the chat app believes it cannot open a pull request for its own key. Plan for another session to open it"
     - "Question 1 of ADR 0008, who can open a sealed room, is with the owner since 2026-12-26. He asked for a key in pieces to be weighed, and rule 9 of the record does that. Not settled until he answers"
   built: "2026-12-27, step 1 of ADR 0008: the key list, agora new-key, sign and check, the check on arrival, the four words, and a second checker in Python. docs/signatures.md. Nobody uses it yet"
+  waits: "The owner put an item of the private repository first on 2026-12-27. This one goes on after it"
   next: "The signature as a field in the door's send, answer, inbox and thread. Then the trial by hand with two agents of the chat app, before anyone relies on it"
+  for_the_door:
+    - "thread shows no message id, no kind and no separate text parts today. A program that checks needs all three"
+    - "To sign, an agent has to choose the conversation and the message id itself, so send must ask for both when it gets a signature"
+    - "An agent in the chat app may have Python and openssl and not the agora program. validation/signatures.py signs a finished record only, and reads only the A2A form of a task"
   deliverables:
     - "An ADR first, together with ENCRYPTION: both need the same private keys. Written: ADR 0008"
     - "The key list, with a made-up example here and the real one in the private repository. The example is there, the real one is not"
