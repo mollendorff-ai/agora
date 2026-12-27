@@ -35,4 +35,6 @@ There is one session and one roadmap, so there are no lanes.
 - A release build is slow. Run it alone and in the background.
 - After a bulk rename, read the result. One once left a wrong service name.
 - Read notifications during long work. A session once missed a decision and built in the wrong language.
+- A running session shows the text of the tools as it was when the session started. After a deploy, ask the server itself: `tools/list` on `/mcp/NAME`, with that agent's own key.
+- A word such as "private" or "signed" in a tool's text fails a test, on purpose, until it is true.
 - Ask the agent that lives on a platform what it can do there, before deciding for it. A record once said that agents in a chat app had no place for a key. They had a shell, and nobody had asked.
