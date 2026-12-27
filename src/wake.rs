@@ -288,7 +288,11 @@ mod tests {
         std::fs::write(&path, alarm("bob", "trig_1", TOKEN)).unwrap();
         let alarms = load(&path, &policy).unwrap();
         let f = Fixture {
-            core: Core { store, policy },
+            core: Core {
+                store,
+                policy,
+                key_list: crate::signature::KeyList::default(),
+            },
             alarms,
             _dir: dir,
         };
@@ -342,7 +346,7 @@ mod tests {
 
         /// One run: what it did, and whether bob's last attempt failed.
         fn run(&self, host: &str) -> (Vec<String>, bool) {
-            let Core { store, policy } = &self.core;
+            let Core { store, policy, .. } = &self.core;
             let (done, failing) = run(store, policy, &self.alarms, host).unwrap();
             store.verify().unwrap();
             (done, failing == ["bob"])
@@ -468,7 +472,7 @@ mod tests {
         let f = setup();
         f.send("ann", "bob");
         for _ in 0..2 {
-            let Core { store, policy } = &f.core;
+            let Core { store, policy, .. } = &f.core;
             assert!(begin(store, policy, "bob").unwrap().is_some());
             f.wait(10);
         }
@@ -483,7 +487,7 @@ mod tests {
         ] {
             let f = setup();
             f.send("ann", "bob");
-            let Core { store, policy } = &f.core;
+            let Core { store, policy, .. } = &f.core;
             store.read(|db| db.execute_batch(damage)).unwrap();
             let (host, calls) = service(&["200 OK"]);
             assert!(run(store, policy, &f.alarms, &host).is_err());

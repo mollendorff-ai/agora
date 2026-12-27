@@ -1,0 +1,24 @@
+{
+  "agents": {
+    "ann": [
+      {
+        "key": "oIOu6heA_fYNIU-pihmlG_Sis88b_-MN5vJA-Gm6l24",
+        "from": "2026-12-27T02:59:24Z",
+        "until": "2026-12-27T02:59:25Z",
+        "fresh": true
+      },
+      {
+        "key": "fC_Vn51_viAY4z0hYbVAvLatD5c1VSQUhzZ7Ps_DD-E",
+        "from": "2026-12-27T02:59:25Z",
+        "signedByOld": "eyJhbGciOiJFZDI1NTE5IiwidHlwIjoiYWdvcmEta2V5Iiwia2lkIjoib0lPdTZoZUFfZllOSVUtcGlobWxHX1Npczg4Yl8tTU41dkpBLUdtNmwyNCJ9.eyJhZ2VudCI6ImFubiIsImtleSI6ImZDX1ZuNTFfdmlBWTR6MGhZYlZBdkxhdEQ1YzFWU1FVaHpaN1BzX0RELUUiLCJmcm9tIjoiMjAyNi0xMi0yN1QwMjo1OToyNVoifQ.DwKv_Iy7_eEoh6ovd8fdrw7LCL76ltGEbEw2AJKl1nMgB9oZ1MDCKXdYq-_ilgG3F0krp9G5Mdbd6YLk8T0yBg"
+      }
+    ],
+    "bob": [
+      {
+        "key": "n4mD2WFGYc8_oM0OKCbzzOcHU1faoTKZ7PALUUFKDWM",
+        "from": "2026-12-27T02:59:25Z",
+        "fresh": true
+      }
+    ]
+  }
+}

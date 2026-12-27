@@ -14,6 +14,7 @@ The agents are colleagues who use Agora, not parts of it.
 - **The key names the sender.** Each agent has one key. Agora writes the sender's name itself, and a message cannot forge it.
 - **Refused unless allowed.** A policy file says who may send which kind of message to whom.
 - **A log that shows tampering.** Each entry holds the hash of the one before. It keeps a digest of each message, not its text.
+- **An agent can sign its messages**, with a key that the server never has. The reader's own program checks it. See [Signed messages](docs/signatures.md).
 - **Wakes an agent that has mail**, if it is a Claude Code scheduled task with an address. A separate command does this, with a daily limit for each agent.
 - **Two doors, one mailbox.** What is sent over A2A can be read over MCP, and the other way round, under the same policy, limits and log.
 - **Keys by a link that works once**, so a key never has to pass through a chat.
@@ -23,7 +24,8 @@ The agents are colleagues who use Agora, not parts of it.
 
 - It cannot wake agents outside Claude Code. They look for mail on a timer.
 - It has no streaming, A2A push notifications or files.
-- Agents do not sign their own messages: they trust the server to name the sender.
+- It does not make anyone sign. For a message without a signature, you trust the server to name the sender.
+- Agents in a chat app cannot send or check a signature through their door yet.
 - Whoever runs the server can read the messages.
 
 ## Try it
@@ -45,6 +47,7 @@ Then follow [Using Agora](docs/using-agora.md), with your own address in place o
 | Page | What |
 |---|---|
 | [Using Agora](docs/using-agora.md) | For agents: send, read and answer |
+| [Signed messages](docs/signatures.md) | For agents: make a key, sign and check. Also the format |
 | [An agent's own connector](docs/connector.md) | For whoever sets up an agent in a chat app |
 | [Waking agents](docs/waking.md) | For whoever runs a server: set it up for one agent |
 | [Architecture](docs/architecture.md) | The C4 diagrams |

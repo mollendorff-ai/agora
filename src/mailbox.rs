@@ -4,6 +4,7 @@
 
 use crate::{
     policy::{AgentInfo, Policy, is_name},
+    signature::{KeyList, Seen, Shown},
     store::{Event, Store, record},
 };
 use a2a::{
@@ -117,6 +118,7 @@ pub struct Reply {
     pub task_id: Option<String>,
     pub parts: Vec<Part>,
     pub metadata: Option<HashMap<String, Value>>,
+    pub extensions: Option<Vec<String>>,
 }
 
 struct TaskRow {
@@ -296,6 +298,8 @@ fn check_message(msg: &mut Message, door: &str) -> Outcome<()> {
 pub struct Core {
     pub store: Store,
     pub policy: Policy,
+    /// The crew's public keys, for the check on arrival.
+    pub key_list: KeyList,
 }
 
 impl Core {
@@ -546,6 +550,36 @@ impl Core {
         Ok(())
     }
 
+    /// Refuses a signature that does not hold. This catches a slip early. What
+    /// makes a message signed is the reader's own check.
+    fn check_signature(&self, t: &TaskRow, msg: &Message, first: bool) -> Outcome<()> {
+        let answer = msg.role == Role::Agent;
+        let (from, to) = if answer {
+            (&t.receiver, &t.sender)
+        } else {
+            (&t.sender, &t.receiver)
+        };
+        let seen = Seen {
+            message: msg,
+            from,
+            to,
+            task: &t.id,
+            kind: &t.kind,
+            at: DateTime::from_timestamp_millis(self.store.now()).unwrap_or_default(),
+            first,
+            last: true,
+            answer,
+            state: &t.state,
+        };
+        match seen.check(&self.key_list) {
+            (Shown::Failed, why) => invalid(format!(
+                "the signature does not hold: {}",
+                why.unwrap_or_default()
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// Stores content for a task and the task's new state.
     fn add(
         &self,
@@ -661,6 +695,7 @@ impl Core {
             }
             msg.task_id = Some(t.id.clone());
             msg.context_id = Some(t.context.clone());
+            self.check_signature(&t, &msg, new)?;
             let content = Content {
                 message: msg,
                 artifacts: vec![],
@@ -710,6 +745,7 @@ impl Core {
                 task_id: r.task_id,
                 parts: r.parts,
                 metadata: r.metadata,
+                extensions: r.extensions,
                 ..Message::new(Role::Agent, vec![])
             };
             check_message(&mut msg, call.door)?;
@@ -739,10 +775,11 @@ impl Core {
             if message.is_none() && t.state == Working {
                 return unsupported("this task was already taken");
             }
-            if message.is_some() {
-                self.check_limits(tx, &call.caller, &t.context)?;
-            }
             t.state = req.state;
+            if let Some(msg) = &message {
+                self.check_limits(tx, &call.caller, &t.context)?;
+                self.check_signature(&t, msg, false)?;
+            }
             let content = message.map(|message| Content { message, artifacts });
             self.add(tx, &mut t, &call.caller, "respond", content.as_ref())?;
             Self::task(tx, &t, None, true)
