@@ -4,6 +4,7 @@ use crate::{
     mailbox::Core,
     policy::{AgentInfo, Limits, Policy, Rule},
     server,
+    signature::KeyList,
     store::Store,
 };
 use a2a::*;
@@ -61,11 +62,19 @@ impl Drop for Fixture {
 }
 
 pub async fn start(db: &Path, policy: Policy) -> Fixture {
+    start_with(db, policy, KeyList::default()).await
+}
+
+pub async fn start_with(db: &Path, policy: Policy, key_list: KeyList) -> Fixture {
     policy.check().unwrap();
     let store = Store::open(db).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let core = Arc::new(Core { store, policy });
+    let core = Arc::new(Core {
+        store,
+        policy,
+        key_list,
+    });
     let app = server::app(core.clone(), url.clone());
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let http = reqwest::Client::builder().no_proxy().build().unwrap();

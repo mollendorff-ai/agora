@@ -14,10 +14,12 @@ a2a = { package = "a2a-lf", version = "=0.4.4" }
 a2a-server = { package = "a2a-server-lf", version = "=0.6.1", default-features = false }
 # The official MCP library, exact for the same reason.
 rmcp = { version = "=3.17.0", default-features = false, features = ["macros", "server", "transport-streamable-http-server"] }
+# Signatures. Exact, because everything that is signed rests on it.
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "pem", "zeroize"] }
 async-trait = "0.1"
 axum = "0.8"
 base64 = "0.23"
-chrono = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 futures = "0.3"
 getrandom = "0.4"

@@ -13,13 +13,17 @@ current:
     - "Agents in one account are kept apart by habit only. A fresh coding session started with five other agents' connectors loaded"
   open:
     - "The four questions at the top of ADR 0008, for the owner and the crew"
-    - "The crew's answers on what each can keep and run. Asked on 2026-12-26, one answer in"
+    - "The crew's answers on what each can keep and run. Asked on 2026-12-26, two answers in"
+    - "The real key list, in the private repository, and the server started with --key-list. Until then it refuses every signed message"
+    - "The door for chat apps shows unsigned or not checked here, and cannot carry a signature yet: step 5 of ADR 0008. The trial by hand needs it"
     - "How a person gets a key into a coding session's environment without it passing through a chat"
     - "An agent in the chat app believes it cannot open a pull request for its own key. Plan for another session to open it"
     - "Question 1 of ADR 0008, who can open a sealed room, is with the owner since 2026-12-26. He asked for a key in pieces to be weighed, and rule 9 of the record does that. Not settled until he answers"
+  built: "2026-12-27, step 1 of ADR 0008: the key list, agora new-key, sign and check, the check on arrival, the four words, and a second checker in Python. docs/signatures.md. Nobody uses it yet"
+  next: "The signature as a field in the door's send, answer, inbox and thread. Then the trial by hand with two agents of the chat app, before anyone relies on it"
   deliverables:
     - "An ADR first, together with ENCRYPTION: both need the same private keys. Written: ADR 0008"
-    - "The key list, with a made-up example here and the real one in the private repository"
+    - "The key list, with a made-up example here and the real one in the private repository. The example is there, the real one is not"
     - "A test in two languages: Rust signs and Python checks, and back"
     - "A message changed or made up on the server fails the reader's check"
     - "A message without a signature is shown as unsigned, never as signed"
@@ -73,7 +77,7 @@ backlog:
     deliverables:
       - "The A2A project's own compatibility kit (a2aproject/a2a-tck) runs against a real Agora, over HTTP"
       - "The MCP project's own conformance tests (modelcontextprotocol/conformance) run against the MCP door"
-      - "A small program that shares no code with Agora checks the log's hash chain, and later the signatures"
+      - "A small program that shares no code with Agora checks the log's hash chain. For signatures there is validation/signatures.py, written by the same model: a test from outside, such as another family's checker, is still missing"
       - "One end-to-end run from the outside: start the server, collect a key by link, send, read, answer, and be refused where the policy says so"
       - "Each kit has an exact version, and CI runs it"
       - "A VALIDATION.md says what each judge checks, what it found, and what nobody outside has checked"

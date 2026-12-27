@@ -3,10 +3,12 @@
 use crate::{
     mailbox::{A2A, CALL, Call, Core, Mailbox, Response as Answer},
     mcp,
+    signature::EXTENSION,
 };
 use a2a::{
-    A2AError, AgentCapabilities, AgentCard, AgentInterface, AgentSkill, HttpAuthSecurityScheme,
-    SecurityScheme, TRANSPORT_PROTOCOL_HTTP_JSON, TRANSPORT_PROTOCOL_JSONRPC, error_reason,
+    A2AError, AgentCapabilities, AgentCard, AgentExtension, AgentInterface, AgentSkill,
+    HttpAuthSecurityScheme, SecurityScheme, TRANSPORT_PROTOCOL_HTTP_JSON,
+    TRANSPORT_PROTOCOL_JSONRPC, error_reason,
 };
 use a2a_server::{jsonrpc::jsonrpc_router, rest::rest_router};
 use axum::{
@@ -204,6 +206,9 @@ impl Server {
         if path == "/agents" && parts.method == Method::GET {
             return self.agents(caller).await;
         }
+        if path == "/key-list" && parts.method == Method::GET {
+            return Json(&self.core.key_list).into_response();
+        }
         if let Some(name) = path.strip_prefix("/mcp/") {
             // A connector set up with another agent's key fails here, at once.
             if name != caller || !self.core.policy.is_agent(caller) {
@@ -336,6 +341,12 @@ impl Server {
             capabilities: AgentCapabilities {
                 streaming: Some(false),
                 push_notifications: Some(false),
+                extensions: Some(vec![AgentExtension {
+                    uri: EXTENSION.into(),
+                    description: Some("A message can carry its sender's own signature.".into()),
+                    required: Some(false),
+                    params: None,
+                }]),
                 ..Default::default()
             },
             default_input_modes: formats.clone(),
