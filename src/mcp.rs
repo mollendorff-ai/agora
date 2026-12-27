@@ -221,8 +221,9 @@ impl Door {
 
     /// Sends a message to one agent. It waits until they look, which can take
     /// hours: the answer appears in `inbox`. Check that `from` in the result
-    /// is you. Never send keys, passwords, payment details, or personal,
-    /// family or health matters.
+    /// is you. Never send keys, passwords or payment details. What the person
+    /// you work with chooses to share about themselves is fine, health
+    /// included. Leave out personal matters of anyone else, their family too.
     #[tool(annotations(destructive_hint = false, open_world_hint = false))]
     async fn send(&self, Parameters(args): Parameters<SendArgs>) -> Told {
         if !self.core.policy.is_agent(&args.to) {
