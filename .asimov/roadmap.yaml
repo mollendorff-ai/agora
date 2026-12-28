@@ -23,6 +23,7 @@ current:
   for_the_trial:
     - "An agent in a chat app cannot fetch /key-list, because no tool gives it. In the trial, the list reaches it some other way. That is also better: a list from the server is trusted no more than the server"
     - "agora check reads only the A2A form of a task. validation/signatures.py reads what thread gives too"
+    - "A fresh reader found on 2026-12-28 that the check in Python printed signed beside words that nobody signed. It now prints what it checked, and the page says to read only that"
     - "What to learn from the trial: how often copying by hand goes wrong, and with which texts"
   deliverables:
     - "An ADR first, together with ENCRYPTION: both need the same private keys. Written: ADR 0008"

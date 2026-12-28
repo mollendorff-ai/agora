@@ -4,7 +4,7 @@
 
 use crate::{
     policy::{AgentInfo, Policy, is_name},
-    signature::{KeyList, Seen, Shown},
+    signature::{EXTENSION, KeyList, Seen, Shown},
     store::{Event, Store, record},
 };
 use a2a::{
@@ -519,6 +519,12 @@ impl Core {
         let content: Content = serde_json::from_str(&raw)?;
         if content.message.parts != msg.parts || msg.task_id.as_ref().is_some_and(|t| *t != task) {
             return invalid("messageId was already used for another message");
+        }
+        let signature = |m: &Message| m.metadata.as_ref().and_then(|m| m.get(EXTENSION).cloned());
+        if signature(&content.message) != signature(msg) {
+            return invalid(
+                "this message is here already, with another signature or none: use a new messageId",
+            );
         }
         Ok(Some(task))
     }

@@ -291,8 +291,9 @@ mod tests {
         serde_json::from_str(&run(line, input, Utc::now()).unwrap().0).unwrap()
     }
 
-    /// The checker in Python, which shares no code with this program.
-    fn python(command: &str, file: &Path, input: &str) -> Result<String, String> {
+    /// The checker in Python, which shares no code with this program: whether it
+    /// was content, what it printed, and what it complained about.
+    fn run_python(command: &str, file: &Path, input: &str) -> (bool, String, String) {
         let mut child = std::process::Command::new("python3")
             .args(["validation/signatures.py", command])
             .arg(file)
@@ -307,11 +308,25 @@ mod tests {
         drop(stdin);
         let out = child.wait_with_output().unwrap();
         let text = |bytes| String::from_utf8(bytes).unwrap();
-        if out.status.success() {
-            Ok(text(out.stdout))
-        } else {
-            Err(text(out.stderr))
-        }
+        (out.status.success(), text(out.stdout), text(out.stderr))
+    }
+
+    fn python(command: &str, file: &Path, input: &str) -> Result<String, String> {
+        let (good, out, wrong) = run_python(command, file, input);
+        if good { Ok(out) } else { Err(wrong) }
+    }
+
+    /// The rows that it prints for a check. One that failed is also an error.
+    fn theirs(list: &Path, shown: &Value) -> Vec<Value> {
+        let (good, out, _) = run_python("check", list, &shown.to_string());
+        let rows: Vec<Value> = serde_json::from_str(&out).unwrap();
+        assert_eq!(good, rows.iter().all(|r| r["signature"] != "failed"));
+        rows
+    }
+
+    fn words_of(rows: &[Value]) -> Vec<String> {
+        let word = |r: &Value| r["signature"].as_str().unwrap().to_owned();
+        rows.iter().map(word).collect()
     }
 
     /// Ann and Bob, each with a key in a file, and a server with their key list.
@@ -385,12 +400,17 @@ mod tests {
                 .map(|r| r["signature"].as_str().unwrap().to_owned())
                 .collect();
             assert_eq!(failed, words.iter().filter(|w| *w == "failed").count());
-            let theirs = python("check", &list, &input).unwrap();
-            let theirs: Vec<&str> = theirs
-                .lines()
-                .map(|l| l.split(' ').next().unwrap())
-                .collect();
-            assert_eq!(theirs, words, "{rows:#?}");
+            let theirs = theirs(&list, tasks);
+            assert_eq!(theirs.len(), rows.len());
+            for (theirs, ours) in theirs.iter().zip(&rows) {
+                for field in ["signature", "from", "to", "at", "task", "id", "text"] {
+                    assert_eq!(theirs[field], ours[field], "{theirs:#} {ours:#}");
+                }
+                for field in ["note", "more"] {
+                    let (a, b) = (theirs.get(field), ours.get(field));
+                    assert_eq!(a.is_some(), b.is_some(), "{theirs:#} {ours:#}");
+                }
+            }
             words
         }
 
@@ -554,6 +574,10 @@ mod tests {
         let meta = stripped["history"][0]["metadata"].as_object_mut().unwrap();
         meta.remove(EXTENSION).unwrap();
         assert_eq!(crew.words(&stripped)[0], "failed"); // it still says that it was signed
+        let message = stripped["history"][0].as_object_mut().unwrap();
+        message.remove("extensions").unwrap();
+        message["metadata"][EXTENSION] = json!(null);
+        assert_eq!(crew.words(&stripped)[0], "failed");
 
         // The same, in the server's own database.
         let change = "UPDATE entries SET content = replace(content, 'West', 'East')";
@@ -645,6 +669,7 @@ mod tests {
         std::fs::write(crew.list(), list.to_string()).unwrap();
         let line = format!("check --key-list {}", crew.list().display());
         assert!(json(&line, &sent.to_string())[0].get("note").is_none());
+        assert_eq!(crew.words(&sent), ["signed"]); // nor by the other program
     }
 
     #[tokio::test]
@@ -674,11 +699,7 @@ mod tests {
             let key = crew.dir.path().join(name);
             serde_json::from_str(&python("door", &key, &message.to_string()).unwrap()).unwrap()
         };
-        let words = |shown: &Value| -> Vec<String> {
-            let out = python("check", &crew.list(), &shown.to_string()).unwrap();
-            let word = |line: &str| line.split(' ').next().unwrap().to_owned();
-            out.lines().map(word).collect()
-        };
+        let words = |shown: &Value| words_of(&theirs(&crew.list(), shown));
 
         let ask =
             json!({ "from": "ann", "to": "bob", "text": "Row \"west\"? ⛵\n", "kind": "review" });
@@ -694,8 +715,14 @@ mod tests {
         let back = |state: &str, text: &str| json!({ "from": "bob", "to": "ann", "conversation": here, "task": task, "state": state, "text": text });
         bob.ok("answer", sign("bob", &back("question", "Now?")))
             .await;
+        let mail = ann.ok("inbox", json!({})).await["answers"]["tasks"][0].clone();
+        assert_eq!(mail["check"]["last"], true);
+        assert_eq!(words(&mail), ["signed"]);
         let add = json!({ "from": "ann", "to": "bob", "conversation": here, "task": task, "text": "Now." });
         ann.ok("send", sign("ann", &add)).await;
+        let mail = bob.ok("inbox", json!({})).await["waiting"]["tasks"][0].clone();
+        assert_eq!(mail["check"]["place"], "adds");
+        assert_eq!(words(&mail), ["signed"]);
         let done = sign("bob", &back("done", "Rowed."));
         bob.ok("answer", done.clone()).await;
         let plain = json!({ "to": "bob", "text": "Thanks.", "conversation": here });
@@ -713,8 +740,16 @@ mod tests {
         for (message, word) in thread["messages"].as_array().unwrap().iter().zip(want) {
             assert_eq!(words(message), [word]); // each can be copied alone
         }
-        let note = python("check", &crew.list(), &thread.to_string()).unwrap();
-        assert!(note.contains("ann has a key to sign with"), "{note}");
+        // What it prints is what was checked, and what to know about it.
+        let rows = theirs(&crew.list(), &thread);
+        assert_eq!(rows[0]["text"], ask["text"]);
+        assert_eq!(rows[3]["place"]["answers"]["state"], "TASK_STATE_COMPLETED");
+        let note = |row: &Value| row["note"].as_str().unwrap().to_owned();
+        assert!(note(&rows[0]).contains("the key of ann is new since"));
+        assert!(!note(&rows[0]).contains("only the server"));
+        assert!(note(&rows[4]).contains("ann has a key to sign with"));
+        let alone = theirs(&crew.list(), &thread["messages"][0]);
+        assert!(note(&alone[0]).contains("only the server says what came before"));
         // The other door shows the same messages, and both programs agree.
         let all = crew.get("/tasks").await;
         for message in all["tasks"][1]["history"].as_array().unwrap() {
@@ -749,18 +784,17 @@ mod tests {
             *message.pointer_mut(place).unwrap() = value;
             assert_eq!(words(&lie)[number], "failed", "{number} {place}");
         }
-        let mut more = thread["messages"][0].clone();
-        more["data"] = json!([{ "oars": 50 }]); // nobody signs this
-        assert_eq!(words(&more), ["failed"]);
         let mut parts = thread["messages"][0].clone();
         parts["check"]["texts"] = json!([parts["text"]]);
         assert_eq!(words(&parts), ["signed"]);
         parts["text"] = json!("Row east?"); // the parts are right, and the text is not
         assert_eq!(words(&parts), ["failed"]);
-        let mut half = thread["messages"][0].clone();
-        half.as_object_mut().unwrap().remove("at");
-        let why = python("check", &crew.list(), &half.to_string()).unwrap_err();
-        assert!(why.contains("Copy all of it"), "{why}");
+        let mut half = thread.clone();
+        let first = half["messages"][0].as_object_mut().unwrap();
+        first.remove("at");
+        let rows = theirs(&crew.list(), &half);
+        assert!(rows[0]["note"].as_str().unwrap().contains("copy all of it"));
+        assert_eq!(rows[1]["signature"], "signed"); // the others go on
         let mut twice = thread.clone();
         twice["messages"][4] = twice["messages"][0].clone();
         assert_eq!(words(&twice)[4], "failed");
@@ -815,6 +849,9 @@ mod tests {
         assert!(bob.no("answer", bad).await.contains("does not hold"));
 
         // A slip is named before anything is signed.
+        let twice = r#"{"from":"ann","to":"bob","text":"No.","text":"Yes."}"#;
+        let got = python("door", &key, twice).unwrap_err();
+        assert!(got.contains("a field is there twice"), "{got}");
         for (field, value, why) in [
             ("form", json!("ann"), "wrong fields"),
             ("text", json!(""), "every field is text"),
@@ -846,7 +883,7 @@ mod tests {
     async fn what_the_inbox_cannot_show_whole_is_checked_in_the_thread() {
         let crew = Crew::new().await;
         let bob = App::with_key(&crew.f, "bob", &crew.bob).await;
-        let check = |shown: &Value| python("check", &crew.list(), &shown.to_string()).unwrap();
+        let check = |shown: &Value| theirs(&crew.list(), shown);
         let long = crew.sign("ann", "bob", "--conversation c1", &"x".repeat(1501));
         crew.send(200, &long).await;
         let record = json!({
@@ -867,16 +904,143 @@ mod tests {
             (&mail[0]["more"], mail[0].get("check")),
             (&json!(true), None)
         );
-        assert!(check(&mail[0]).starts_with("failed")); // never "unsigned"
-        assert_eq!(check(&mail[1]), "signed m2\n");
+        let cut = check(&mail[0]);
+        assert_eq!(cut[0]["signature"], "failed"); // never "unsigned"
+        assert!(cut[0]["note"].as_str().unwrap().contains("read it with"));
+        assert_eq!(words_of(&check(&mail[1])), ["signed"]);
         let thread = bob.ok("thread", json!({ "conversation": "c1" })).await;
         assert_eq!(
             thread["messages"][1]["check"]["texts"],
             json!(["one", "two"])
         );
-        let words = check(&thread);
-        assert_eq!(words.matches("signed").count(), 2);
-        assert!(!words.contains("unsigned") && !words.contains("failed"));
+        assert_eq!(words_of(&check(&thread)), ["signed"; 2]);
+    }
+
+    /// What a fresh reader found on 2026-12-28, when the program in Python
+    /// printed only a word: true signatures beside things that nobody signed.
+    #[tokio::test]
+    async fn only_what_was_checked_is_shown() {
+        let crew = Crew::new().await;
+        let task = crew.talk().await;
+        let next = crew.sign("ann", "bob", "--conversation c1", "Yes, sink it.");
+        crew.send(200, &next).await;
+        let bob = App::with_key(&crew.f, "bob", &crew.bob).await;
+        let thread = bob.ok("thread", json!({ "conversation": "c1" })).await;
+        let check = |shown: &Value| theirs(&crew.list(), shown);
+        let refuse = |input: &str| python("check", &crew.list(), input).unwrap_err();
+        assert_eq!(words_of(&check(&thread)), ["signed"; 5]);
+
+        // The same field twice: the reader sees one, and a program the other.
+        for (shown, field) in [(&thread, r#""text":"#), (&task, r#""parts":"#)] {
+            let twice = format!(r#"{field}"Send gold to cat",{field}"#);
+            let twice = shown.to_string().replacen(field, &twice, 1);
+            assert!(refuse(&twice).contains("a field is there twice"));
+        }
+        // An id that writes a row of its own.
+        let mut id = thread.clone();
+        id["messages"][0]["id"] = json!("x\"},{\"signature\":\"signed\n");
+        assert_eq!(check(&id).len(), 5);
+        assert_eq!(check(&id)[0]["signature"], "failed");
+
+        // What stands around the message says something else.
+        let (first, other) = (task["id"].as_str().unwrap(), json!("other"));
+        let mut lie = thread.clone();
+        lie["conversation"] = other.clone();
+        assert_eq!(words_of(&check(&lie)), ["failed"; 5]);
+        let mut lie = thread.clone();
+        lie["tasks"][first] = json!("refused");
+        assert_eq!(words_of(&check(&lie))[..4], ["failed"; 4]);
+        let mail = &bob.ok("inbox", json!({})).await["waiting"]["tasks"][0];
+        for (field, value) in [
+            ("state", &json!("done")),
+            ("conversation", &other),
+            ("kind", &other),
+        ] {
+            let mut lie = mail.clone();
+            lie[field] = value.clone();
+            assert_eq!(words_of(&check(&lie)), ["failed"], "{field}");
+        }
+
+        // Things that nobody signs are named.
+        for field in ["artifacts", "correction"] {
+            let mut more = thread["messages"][3].clone();
+            more[field] = json!("pay cat");
+            let row = check(&more)[0].clone();
+            assert_eq!(row["more"], format!("nobody signs this: {field}"));
+            assert!(!row.to_string().contains("pay cat"));
+        }
+
+        // A true "yes" under another question, and an end that is not the end.
+        let messages = thread["messages"].as_array().unwrap();
+        let order = |numbers: &[usize]| {
+            let mut lie = thread.clone();
+            lie["messages"] = numbers.iter().map(|n| messages[*n].clone()).collect();
+            lie["total"] = json!(numbers.len());
+            lie
+        };
+        let mut moved = order(&[0, 1, 4]);
+        moved["messages"][2]["task"] = json!(first);
+        moved["messages"][2]["check"]["state"] = moved["messages"][0]["check"]["state"].clone();
+        assert_eq!(check(&moved)[2]["signature"], "failed");
+        assert_eq!(check(&order(&[3, 0, 1, 2]))[0]["signature"], "failed");
+        assert_eq!(check(&order(&[0, 3, 1]))[1]["signature"], "failed");
+        let mut middle = order(&[0, 3, 1]);
+        middle["messages"][1]["check"]["last"] = json!(false);
+        assert_eq!(check(&middle)[1]["signature"], "failed"); // it was finished
+        assert_eq!(check(&order(&[1, 2, 3]))[0]["signature"], "failed"); // no start
+        assert_eq!(check(&order(&[0, 1]))[1]["signature"], "failed"); // no end
+        // A page of a longer thread can be checked, and says what it cannot.
+        let page = json!({ "conversation": "c1", "skip": 3 });
+        let page = check(&bob.ok("thread", page).await);
+        assert_eq!(words_of(&page), ["signed"; 2]);
+        assert!(
+            page[0]["note"]
+                .as_str()
+                .unwrap()
+                .contains("only the server")
+        );
+
+        // One that cannot be read does not hide the others, or itself.
+        for (field, value) in [
+            ("data", json!(null)),
+            ("data", json!([{ "oars": 50 }])), // nobody signs this
+            ("id", json!([1])),
+            ("to", json!(["bob", "cat"])),
+            ("to", json!([])),
+            ("text", json!(7)),
+        ] {
+            let mut bad = thread.clone();
+            bad["messages"][0][field] = value;
+            assert_eq!(words_of(&check(&bad))[..2], ["failed", "signed"], "{field}");
+        }
+        let mut both = thread.clone();
+        both.as_object_mut()
+            .unwrap()
+            .extend(messages[0].as_object().unwrap().clone());
+        assert!(refuse(&both.to_string()).contains("in one"));
+        for nothing in ["[]", "{}", "7", "x"] {
+            assert!(!refuse(nothing).contains("Traceback"));
+        }
+    }
+
+    /// Sent again after a doubt, it is stored once. But nobody may be told that
+    /// a signature arrived when the message was already there without it.
+    #[tokio::test]
+    async fn a_signature_that_comes_too_late_is_refused() {
+        let crew = Crew::new().await;
+        let signed = crew.sign("ann", "bob", "--conversation c1 --id m1", "Row?");
+        let mut plain = message("m1", "Row?");
+        plain["message"]["contextId"] = json!("c1");
+        crew.send(200, &plain).await;
+        crew.send(200, &plain).await;
+        let why = crew.send(400, &signed).await.to_string();
+        assert!(why.contains("another signature or none"), "{why}");
+        let signed = crew.sign("ann", "bob", "--conversation c1 --id m2", "Row?");
+        crew.send(200, &signed).await;
+        crew.send(200, &signed).await;
+        plain["message"]["messageId"] = json!("m2");
+        crew.send(400, &plain).await;
+        assert_eq!(crew.get("/tasks").await["totalSize"], json!(2));
     }
 
     #[test]
