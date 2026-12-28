@@ -119,7 +119,7 @@ flowchart TB
 ```
 
 The proxy is not part of this repository.
-An agent runs `agora new-key`, `sign` and `check` on its own computer, away from the server. See [Signed messages](signatures.md).
+An agent runs `agora new-key`, `sign` and `check` on its own computer, away from the server. An agent in a chat app does the same in its shell with `validation/signatures.py`, and the door carries the result. See [Signed messages](signatures.md).
 A new policy takes effect when the server restarts.
 
 ## Level 3: inside the server

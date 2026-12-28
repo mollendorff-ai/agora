@@ -6,8 +6,15 @@ The format is in docs/signatures.md. This was written from that page, and the
 tests in src/agent.rs compare its answers with those of the Rust program.
 
   signatures.py sign KEY.pem            a record on standard input, a JWS out
-  signatures.py check KEY-LIST.json     a task, or a list of tasks, on standard
-                                        input; one line for each message out
+  signatures.py entry KEY.pem           what the crew's key list needs for a first
+                                        key; nothing on standard input
+  signatures.py door KEY.pem            for an agent in a chat app: what it will
+                                        send, on standard input; the fields for
+                                        the tool `send` or `answer` out
+  signatures.py check KEY-LIST.json     on standard input, a task or a list of
+                                        tasks, or what the tool `thread` gave,
+                                        or one message of it; one line for each
+                                        message out
 """
 
 import base64
@@ -17,8 +24,9 @@ import re
 import subprocess
 import sys
 import tempfile
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 EXTENSION = "https://github.com/mollendorff-ai/agora/signatures/v1"
 # What comes before the 32 bytes of an Ed25519 public key in DER (RFC 8410).
@@ -26,6 +34,14 @@ DER = bytes.fromhex("302a300506032b6570032100")
 FINAL = {f"TASK_STATE_{s}" for s in ("COMPLETED", "FAILED", "CANCELED", "REJECTED")}
 WORKING, CANCELED = "TASK_STATE_WORKING", "TASK_STATE_CANCELED"
 ASKED = "TASK_STATE_INPUT_REQUIRED"
+# The words of the tool `answer`.
+WORDS = {
+    "taken": WORKING,
+    "question": ASKED,
+    "done": "TASK_STATE_COMPLETED",
+    "failed": "TASK_STATE_FAILED",
+    "refused": "TASK_STATE_REJECTED",
+}
 
 
 class Wrong(Exception):
@@ -80,10 +96,18 @@ def time(text):
 # --- Signing
 
 
+def public(key):
+    der = openssl("pkey", "-in", key, "-pubout", "-outform", "DER").stdout
+    need(der.startswith(DER), "not an Ed25519 key")
+    return encode(der[len(DER) :])
+
+
+def now():
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def sign(key, typ, payload):
-    public = openssl("pkey", "-in", key, "-pubout", "-outform", "DER").stdout
-    need(public.startswith(DER), "not an Ed25519 key")
-    header = {"alg": "Ed25519", "typ": typ, "kid": encode(public[len(DER) :])}
+    header = {"alg": "Ed25519", "typ": typ, "kid": public(key)}
     signed = f"{encode(json.dumps(header).encode())}.{encode(payload)}"
     with tempfile.TemporaryDirectory() as folder:
         text = Path(folder, "text")
@@ -91,6 +115,37 @@ def sign(key, typ, payload):
         made = openssl("pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", text)
     need(made.returncode == 0, made.stderr.decode())
     return f"{signed}.{encode(made.stdout)}"
+
+
+def for_door(key, given):
+    """Signs a message, and returns what to give the tool, field by field."""
+    given = json.loads(given, object_pairs_hook=once)
+    fields(given, ("from", "to", "text"), ("conversation", "id", "task", "kind", "state"))
+    need(all(isinstance(v, str) and v for v in given.values()), "every field is text")
+    task, state = given.get("task"), given.get("state")
+    need(task or not state, "an answer needs the task")
+    need(not task or "conversation" in given, "a task needs its conversation")
+    need(not task or "kind" not in given, "only a new task has a kind")
+    need(not state or state in WORDS, f"the state is one of {', '.join(WORDS)}")
+    given = {"conversation": str(uuid4()), "id": str(uuid4())} | given
+    if state:
+        place = {"answers": {"task": task, "state": WORDS[state]}}
+    elif task:
+        place = {"adds": {"task": task}}
+    else:
+        place = {"opens": {"kind": given.get("kind", "message")}}
+    record = {
+        "from": given.pop("from"),
+        "to": [given["to"]],
+        "conversation": given["conversation"],
+        "id": given["id"],
+        "at": now(),
+        "text": [hashlib.sha256(given["text"].encode()).hexdigest()],
+        "place": place,
+    }
+    if state:  # `answer` finds these two by the task
+        del given["to"], given["conversation"]
+    return given | {"jws": sign(key, "agora-message", json.dumps(record).encode())}
 
 
 # --- Checking
@@ -196,28 +251,89 @@ def check(agents, task, message, first, last):
     return "signed"
 
 
-def main(command, path):
-    given = sys.stdin.buffer.read()
-    if command == "sign":
-        print(sign(path, "agora-message", given))
+def from_door(shown):
+    """One message as the door's tools show it, in the form of A2A."""
+    more, text = shown.get("check") or {}, shown["text"]
+    texts = more.get("texts", [text])
+    if "\n\n".join(texts) != text:
+        texts = [text]  # what the agent read is what counts
+    parts = [{"text": t} for t in texts] + [{"data": d} for d in shown.get("data", [])]
+    need(len(shown["to"]) == 1, "a message to one agent")
+    sides = [shown["from"], shown["to"][0]]
+    if more.get("place") == "answers":
+        sides.reverse()
+    task = {
+        "id": shown["task"],
+        "status": {"state": more.get("state")},
+        "metadata": dict(zip(("agora.from", "agora.to"), sides)) | {"agora.kind": more.get("kind")},
+    }
+    message = {
+        "messageId": shown["id"],
+        "contextId": more.get("conversation"),
+        "parts": parts,
+        "extensions": [] if shown["signature"] == "unsigned" and not more else [EXTENSION],
+        "metadata": {"agora.from": shown["from"], "agora.at": shown["at"]},
+    }
+    if "jws" in more:
+        message["metadata"][EXTENSION] = more["jws"]
+    return task, message, more.get("place") == "opens", more.get("last")
+
+
+def listed(given):
+    """Each message, with its task, and whether it is the first and the last there."""
+    if "signature" in given or "messages" in given:
+        yield from map(from_door, [given] if "signature" in given else given["messages"])
         return
-    agents, given, seen = load(path), json.loads(given), set()
     for task in given.get("tasks", [given.get("task", given)]):
         answer = task["status"].get("message")
         messages = task.get("history") or ([answer] if answer else [])
         for number, message in enumerate(messages):
-            name = (fact(message, "from"), message["messageId"])
-            why = ""
-            try:
-                word = check(agents, task, message, number == 0, number + 1 == len(messages))
-                need(word != "signed" or name not in seen, "the server shows it twice")
-            except (Wrong, ValueError) as error:
-                word, why = "failed", f": {error}"
-            seen.add(name)
-            print(f"{word} {name[1]}{why}")
+            yield task, message, number == 0, number + 1 == len(messages)
+
+
+def unused(agents, message):
+    """Says so if the sender had a key when this arrived."""
+    sender = fact(message, "from")
+    try:
+        at = time(fact(message, "at"))
+    except Wrong:
+        return ""
+    for key in agents.get(sender, []):
+        if time(key["from"]) <= at and not (key.get("until") and time(key["until"]) <= at):
+            return f": {sender} has a key to sign with, and did not use it"
+    return ""
+
+
+def main(command, path):
+    if command == "entry":
+        print(json.dumps({"key": public(path), "from": now(), "fresh": True}, indent=2))
+        return
+    given = sys.stdin.buffer.read()
+    if command == "sign":
+        print(sign(path, "agora-message", given))
+        return
+    if command == "door":
+        print(json.dumps(for_door(path, given), indent=2, ensure_ascii=False))
+        return
+    agents, seen = load(path), set()
+    for task, message, first, last in listed(json.loads(given)):
+        name = (fact(message, "from"), message["messageId"])
+        try:
+            word = check(agents, task, message, first, last)
+            need(word != "signed" or name not in seen, "the server shows it twice")
+            why = unused(agents, message) if word == "unsigned" else ""
+        except (Wrong, ValueError) as error:
+            word, why = "failed", f": {error}"
+        seen.add(name)
+        print(f"{word} {name[1]}{why}")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("sign", "check"):
+    if len(sys.argv) != 3 or sys.argv[1] not in ("entry", "sign", "door", "check"):
         sys.exit(__doc__)
-    main(*sys.argv[1:])
+    try:
+        main(*sys.argv[1:])
+    except Wrong as error:
+        sys.exit(f"signatures.py: {error}")
+    except KeyError as error:
+        sys.exit(f"signatures.py: the field {error} is missing. Copy all of it")
