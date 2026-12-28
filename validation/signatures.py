@@ -49,7 +49,7 @@ SAID = {state: word for word, state in WORDS.items()}
 SAID |= {CANCELED: "canceled", "TASK_STATE_SUBMITTED": "waiting"}
 # What the door may show of a message. Anything else is not signed.
 SHOWN = {"from", "to", "at", "task", "id", "signature", "text", "check", "door"}
-SHOWN |= {"conversation", "kind", "state", "messages"}  # these are in `inbox` only
+SHOWN |= {"conversation", "kind", "state", "messages", "more"}  # these are in `inbox` only
 
 
 class Wrong(Exception):
@@ -97,7 +97,7 @@ def time(text):
         at = datetime.fromisoformat(text)
     except ValueError as error:
         raise Wrong("not a time") from error
-    need(at.tzinfo, "a time without a zone")
+    need(at.tzinfo and text.isascii(), "a time without a zone, or with odd letters")
     return at
 
 
@@ -128,18 +128,20 @@ def sign(key, typ, payload):
 def for_door(key, given):
     """Signs a message, and returns what to give the tool, field by field."""
     given = json.loads(given, object_pairs_hook=once)
-    fields(given, ("from", "to", "text"), ("conversation", "id", "task", "kind", "state"))
+    fields(given, ("from", "to", "text"), ("conversation", "id", "task", "after", "kind", "state"))
     need(all(isinstance(v, str) and v for v in given.values()), "every field is text")
     task, state = given.get("task"), given.get("state")
     need(task or not state, "an answer needs the task")
     need(not task or "conversation" in given, "a task needs its conversation")
+    need(bool(task) == ("after" in given), "`after` goes with a task: the id of its newest message")
     need(not task or "kind" not in given, "only a new task has a kind")
     need(not state or state in WORDS, f"the state is one of {', '.join(WORDS)}")
     given = {"conversation": str(uuid4()), "id": str(uuid4())} | given
+    after = given.pop("after", None)
     if state:
-        place = {"answers": {"task": task, "state": WORDS[state]}}
+        place = {"answers": {"task": task, "after": after, "state": WORDS[state]}}
     elif task:
-        place = {"adds": {"task": task}}
+        place = {"adds": {"task": task, "after": after}}
     else:
         place = {"opens": {"kind": given.get("kind", "message")}}
     record = {
@@ -216,8 +218,8 @@ def may_follow(signed, now, last):
     return now == signed or now in later.get(signed, ())
 
 
-def check(agents, task, message, first, last):
-    """The word for one message, what to know about its key, and its signed place."""
+def check(agents, task, message, first, before, last):
+    """The word for one message, what to know about its key, and what was signed."""
     data = message.get("metadata") or {}
     if EXTENSION not in data and EXTENSION not in (message.get("extensions") or []):
         return "unsigned", unused(agents, message), None
@@ -250,18 +252,19 @@ def check(agents, task, message, first, last):
         fields(where, ("kind",))
         need(first and not answer and where["kind"] == fact(task, "kind"), "another place")
     elif place == "adds":
-        fields(where, ("task",))
+        fields(where, ("task", "after"))
         need(not answer and where["task"] == task["id"], "another task")
     else:
         need(place == "answers", "an unknown place")
-        fields(where, ("task", "state"))
+        fields(where, ("task", "after", "state"))
         need(answer and where["task"] == task["id"], "another task")
         need(may_follow(where["state"], task["status"]["state"], last), "another state")
+    need(before is None or where.get("after") == before, "another message before it")
     note = ""
     if key.get("fresh") and signed - since < timedelta(days=7):
         day = since.astimezone(UTC).date()
         note = f"the key of {sender} is new since {day}, and no older key vouches for it"
-    return "signed", note, record["place"]
+    return "signed", note, record
 
 
 def unused(agents, message):
@@ -279,15 +282,17 @@ def unused(agents, message):
 
 # --- What was given: the form of A2A, or what the door's tools show
 #
-# Each reader below returns the task, the message, whether it is the first and
-# the last of its task, the names of what nobody signs, and what else to tell.
+# Each reader below returns the task, the message, whether it is the first of its
+# task, the id of the one before it, whether it is the last, the names of what
+# nobody signs, and what else to tell.
 
 
 def from_a2a(task, messages, number):
     message, more = messages[number], []
     if task.get("artifacts") or not all("text" in p for p in message["parts"]):
         more = ["the message or its task also holds things that nobody signs"]
-    return task, message, number == 0, number + 1 == len(messages), more, ""
+    before, last = messages[number - 1]["messageId"] if number else None, len(messages) - 1
+    return task, message, number == 0, before, number == last, more, ""
 
 
 def from_door(thread, number):
@@ -317,6 +322,9 @@ def from_door(thread, number):
     cut = shown["signature"] != "unsigned" and "more" in shown
     need(not cut, "only a part of it is shown: read it with `thread`")
     first, last, note = more.get("place") == "opens", more.get("last"), ""
+    before = [m["id"] for m in thread["messages"][:number] if m["task"] == shown["task"]]
+    if "more" in shown:
+        note = "only a part of it is shown"
     if more:
         first, last, note = position(thread, number, first, last)
         for said in (shown, thread):
@@ -325,7 +333,7 @@ def from_door(thread, number):
         state = SAID.get(more.get("state"))
         need(shown.get("state", state) == state, "another state")
         need(thread.get("tasks", {}).get(shown["task"], state) == state, "another state")
-    return task, message, first, last, beside, note
+    return task, message, first, before[-1] if before else None, last, beside, note
 
 
 def position(thread, number, first, last):
@@ -333,7 +341,6 @@ def position(thread, number, first, last):
     tasks = [m["task"] for m in thread["messages"]]
     here, whole = tasks[number], thread.get("total") == len(tasks)
     before, after = here in tasks[:number], here in tasks[number + 1 :]
-    need(not (first and before), "it opened a task, and others of that task come before it")
     need(not (last and after), "others of its task come after it")
     if not whole:
         return first, last, "only the server says what came before and after it"
@@ -361,7 +368,7 @@ def row(agents, seen, read, where):
     """What a reader may rely on, for one message."""
     out, notes, more = {"signature": "failed"}, [], []
     try:
-        task, message, first, last, more, alone = read(*where)
+        task, message, first, before, last, more, alone = read(*where)
         sender, opener = fact(message, "from"), fact(task, "from")
         texts = [part["text"] for part in message["parts"] if "text" in part]
         out |= {
@@ -375,11 +382,15 @@ def row(agents, seen, read, where):
         name = (sender, message["messageId"])
         twice = name in seen
         seen.add(name)
-        word, note, place = check(agents, task, message, first, last)
+        word, note, record = check(agents, task, message, first, before, last)
         need(word != "signed" or not twice, "the server shows it twice")
-        out["signature"], notes = word, [note, alone]
-        if place:
-            out |= {"conversation": message["contextId"], "place": place}
+        notes = [note, alone]
+        if record:  # only what the sender signed, and no word of the server's
+            at = time(record["at"]).astimezone(UTC).isoformat().replace("+00:00", "Z")
+            out = record | {"at": at, "text": out["text"]}
+            if before is None and "opens" not in record["place"] and not alone:
+                notes.append("the message before it is not shown")
+        out["signature"] = word
     except (Wrong, ValueError) as error:
         notes = [str(error)]
     except (KeyError, TypeError, AttributeError) as error:

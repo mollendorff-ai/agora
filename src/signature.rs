@@ -245,16 +245,22 @@ pub struct Record {
 }
 
 /// Where the message goes. Without this, a true "yes" could be moved under
-/// another question.
+/// another question. `after` is the id of the message right before it in the
+/// task. The task's id alone is not enough: the server makes it up, so it could
+/// change two questions over.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum Place {
     /// It opens a task of this kind. The server makes up the task's id later.
     Opens { kind: String },
     /// It adds to a task of the sender's own.
-    Adds { task: String },
+    Adds { task: String, after: String },
     /// It answers a task, and leaves it in this state.
-    Answers { task: String, state: TaskState },
+    Answers {
+        task: String,
+        after: String,
+        state: TaskState,
+    },
 }
 
 pub fn seconds(at: DateTime<Utc>) -> DateTime<Utc> {
@@ -324,8 +330,8 @@ pub struct Seen<'a> {
     pub kind: &'a str,
     /// When it reached the server.
     pub at: DateTime<Utc>,
-    /// The first message of its task.
-    pub first: bool,
+    /// The id of the message right before it in its task, if one is shown.
+    pub before: Option<&'a str>,
     /// The newest message of its task.
     pub last: bool,
     /// Whether the receiver of the task wrote it.
@@ -362,12 +368,17 @@ impl Seen<'_> {
             return differs("text");
         }
         match &record.place {
-            Place::Opens { kind } if !self.first || self.answer || kind != self.kind => {
+            Place::Opens { kind } if self.before.is_some() || self.answer || kind != self.kind => {
                 differs("kind of message or place for it")
             }
-            Place::Adds { task } if self.answer || task != self.task => differs("task"),
+            Place::Adds { task, .. } if self.answer || task != self.task => differs("task"),
             Place::Answers { task, .. } if !self.answer || task != self.task => differs("task"),
             Place::Answers { state, .. } if !self.may_follow(state) => differs("state"),
+            Place::Adds { after, .. } | Place::Answers { after, .. }
+                if self.before.is_some_and(|before| before != after) =>
+            {
+                differs("message before it, so read the task again: another one")
+            }
             _ => Ok(()),
         }
     }
@@ -387,21 +398,21 @@ impl Seen<'_> {
             )
     }
 
-    /// Checks the signature. Returns the word for the reader, and what else to
-    /// tell: why it failed, or what to know about a key.
-    pub fn check(&self, list: &KeyList) -> (Shown, Option<String>) {
+    /// Checks the signature. Returns the word for the reader, what else to tell
+    /// (why it failed, or what to know), and what was signed if it holds.
+    pub fn check(&self, list: &KeyList) -> (Shown, Option<String>, Option<Record>) {
         match carried(self.message).and_then(|jws| jws.map(|j| self.verify(j, list)).transpose()) {
-            Ok(Some(note)) => (Shown::Signed, note),
-            Err(why) => (Shown::Failed, Some(why)),
+            Ok(Some((record, note))) => (Shown::Signed, note, Some(record)),
+            Err(why) => (Shown::Failed, Some(why), None),
             Ok(None) => {
                 let has_key = list.of_agent(self.from).iter().any(|k| k.covers(self.at));
                 let note = format!("{} has a key to sign with, and did not use it", self.from);
-                (Shown::Unsigned, has_key.then_some(note))
+                (Shown::Unsigned, has_key.then_some(note), None)
             }
         }
     }
 
-    fn verify(&self, jws: &str, list: &KeyList) -> Result<Option<String>, String> {
+    fn verify(&self, jws: &str, list: &KeyList) -> Result<(Record, Option<String>), String> {
         let (kid, record): (_, Record) = open(jws, MESSAGE)?;
         let Some(key) = list.of_agent(self.from).iter().find(|k| k.key == kid) else {
             return Err(format!("the key list has no such key for {}", self.from));
@@ -414,13 +425,17 @@ impl Seen<'_> {
         }
         self.matches(&record)?;
         let new = key.fresh && record.at - key.from < FRESH;
-        Ok(new.then(|| {
+        let new = new.then(|| {
             format!(
                 "the key of {} is new since {}, and no older key vouches for it",
                 self.from,
                 key.from.format("%F")
             )
-        }))
+        });
+        let cut = self.before.is_none() && !matches!(record.place, Place::Opens { .. });
+        let cut = cut.then(|| "the message before it is not shown".to_owned());
+        let notes: Vec<String> = new.into_iter().chain(cut).collect();
+        Ok((record, (!notes.is_empty()).then(|| notes.join("; "))))
     }
 }
 
@@ -615,7 +630,7 @@ pub mod tests {
                 task: "t",
                 kind: "message",
                 at: at(1),
-                first: false,
+                before: None,
                 last,
                 answer: true,
                 state: now,

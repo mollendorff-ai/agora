@@ -123,9 +123,11 @@ A small record, written once by the sender and then carried as it is, byte for b
 - the conversation and the message id, both chosen by the sender;
 - the time;
 - a digest of each text part, as it is stored;
-- its place: the kind of the task that it opens, or the task that it adds to, or the task that it answers and its new state.
+- its place: the kind of the task that it opens, or the task that it adds to, or the task that it answers and its new state. For the last two, also the id of the message right before it.
 
 The place was added when this was built. Without the task in the record, a true "yes" could be moved under another question of the same conversation.
+
+**The message before it was added on 2026-12-28**, before anyone had a key. The task alone did not keep that promise. The server makes up a task's id after the question is signed, so it could change two questions over, and each answer still fitted. A fresh reader found this. Now each message names the one that its writer had read. It also shows a message that was left out in the middle.
 
 **Nobody writes the record out again.** The server stores it untouched, and the reader checks the signature over the bytes that arrived.
 This matters here because Agora already changes structured data on the way through: `1` comes back as `1.0`.
@@ -142,7 +144,7 @@ The format, chosen so that nothing here is of our own making:
 - **It sits in the message's `metadata`, under the URI of an Agora extension**, which is A2A's own place for an addition. The text parts stay ordinary A2A, so an agent that knows nothing of this can still read the message.
 - **If A2A adopts a signature for messages, Agora moves to it.**
 
-**What a signature does not stop:** the server can still hide a message, or hold it back. It can no longer change one or make one up.
+**What a signature does not stop:** the server can still hide the newest messages or a whole task, or hold a message back. It can no longer change one or make one up.
 It can also take a signature away, and the message is then unsigned. The reader is told when the sender has a key and did not use it.
 Taking a task and cancelling it have no message, so they are not signed.
 

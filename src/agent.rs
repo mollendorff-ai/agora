@@ -67,8 +67,11 @@ pub struct Sign {
     #[arg(long, conflicts_with = "task")]
     kind: Option<String>,
     /// The task that you add to or answer.
-    #[arg(long, requires = "conversation")]
+    #[arg(long, requires_all = ["conversation", "after"])]
     task: Option<String>,
+    /// The id of the newest message in that task: the one that you read last.
+    #[arg(long, requires = "task")]
+    after: Option<String>,
     /// For an answer: the state you leave the task in, such as `TASK_STATE_COMPLETED`.
     #[arg(long, requires = "task")]
     state: Option<String>,
@@ -137,13 +140,18 @@ impl Sign {
             None => None,
             Some(s) => Some(serde_json::from_value(json!(s)).map_err(|e| e.to_string())?),
         };
+        let after = self.after.clone().unwrap_or_default(); // never missing with a task
         let place = match (&self.task, &state) {
             (None, _) => Place::Opens {
                 kind: self.kind.clone().unwrap_or_else(|| "message".into()),
             },
-            (Some(task), None) => Place::Adds { task: task.clone() },
+            (Some(task), None) => Place::Adds {
+                task: task.clone(),
+                after,
+            },
             (Some(task), Some(state)) => Place::Answers {
                 task: task.clone(),
+                after,
                 state: state.clone(),
             },
         };
@@ -216,14 +224,16 @@ fn check_task(list: &KeyList, task: &Task, seen: &mut HashSet<(String, String)>)
         let answer = from != sender;
         let to = if answer { &sender } else { &receiver };
         let at = fact(&message.metadata, "at");
-        let (mut shown, mut note) = Seen {
+        let (mut shown, mut note, record) = Seen {
             message,
             from: &from,
             to,
             task: &task.id,
             kind: &kind,
             at: at.parse().unwrap_or_default(),
-            first: number == 0,
+            before: number
+                .checked_sub(1)
+                .map(|n| messages[n].message_id.as_str()),
             last: number + 1 == messages.len(),
             answer,
             state: &task.status.state,
@@ -240,15 +250,28 @@ fn check_task(list: &KeyList, task: &Task, seen: &mut HashSet<(String, String)>)
             .iter()
             .filter_map(a2a::Part::as_text)
             .collect();
-        let mut row = json!({
-            "signature": shown.word(),
-            "from": from,
-            "to": [to],
-            "at": at,
-            "task": task.id,
-            "id": message.message_id,
-            "text": texts.join("\n\n"),
-        });
+        let text = texts.join("\n\n");
+        // A signed row holds what the sender signed. Any other is the server's word.
+        let mut row = match record.filter(|_| shown == Shown::Signed) {
+            Some(record) => json!({
+                "from": record.from,
+                "to": record.to,
+                "conversation": record.conversation,
+                "id": record.id,
+                "at": record.at,
+                "place": record.place,
+                "text": text,
+            }),
+            None => json!({
+                "from": from,
+                "to": [to],
+                "task": task.id,
+                "id": message.message_id,
+                "at": at,
+                "text": text,
+            }),
+        };
+        row["signature"] = shown.word().into();
         if let Some(note) = note {
             row["note"] = note.into();
         }
@@ -329,6 +352,13 @@ mod tests {
         rows.iter().map(word).collect()
     }
 
+    /// The options that put the next message after this one.
+    fn after(before: &Value) -> String {
+        let [context, id] = ["contextId", "messageId"].map(|f| before["message"][f].clone());
+        let [context, id] = [&context, &id].map(|v| v.as_str().unwrap());
+        format!("--conversation {context} --after {id}")
+    }
+
     /// Ann and Bob, each with a key in a file, and a server with their key list.
     struct Crew {
         dir: tempfile::TempDir,
@@ -403,13 +433,13 @@ mod tests {
             let theirs = theirs(&list, tasks);
             assert_eq!(theirs.len(), rows.len());
             for (theirs, ours) in theirs.iter().zip(&rows) {
-                for field in ["signature", "from", "to", "at", "task", "id", "text"] {
-                    assert_eq!(theirs[field], ours[field], "{theirs:#} {ours:#}");
-                }
+                let (mut theirs, mut ours) = (theirs.clone(), ours.clone());
                 for field in ["note", "more"] {
-                    let (a, b) = (theirs.get(field), ours.get(field));
-                    assert_eq!(a.is_some(), b.is_some(), "{theirs:#} {ours:#}");
+                    let [a, b] = [&mut theirs, &mut ours]
+                        .map(|row| row.as_object_mut().unwrap().remove(field).is_some());
+                    assert_eq!(a, b, "{field} {theirs:#} {ours:#}");
                 }
+                assert_eq!(theirs, ours);
             }
             words
         }
@@ -419,13 +449,13 @@ mod tests {
             let ask = self.sign("ann", "bob", "--conversation c1 --kind review", "Row?");
             let sent = self.send(200, &ask).await["task"].clone();
             let id = sent["id"].as_str().unwrap();
-            let here = format!("--conversation c1 --task {id}");
-            let question = format!("{here} --state TASK_STATE_INPUT_REQUIRED");
+            let here = |before: &Value| format!("--task {id} {}", after(before));
+            let question = format!("{} --state TASK_STATE_INPUT_REQUIRED", here(&ask));
             let back = self.sign("bob", "ann", &question, "Which way?\n");
             self.answer(200, id, &back).await;
-            let add = self.sign("ann", "bob", &here, "West ⛵");
+            let add = self.sign("ann", "bob", &here(&back), "West ⛵");
             self.send(200, &add).await;
-            let done = format!("{here} --state TASK_STATE_COMPLETED");
+            let done = format!("{} --state TASK_STATE_COMPLETED", here(&add));
             self.answer(200, id, &self.sign("bob", "ann", &done, "Rowed."))
                 .await
         }
@@ -484,8 +514,7 @@ mod tests {
         let taken = json!({ "state": "TASK_STATE_WORKING" });
         assert_eq!(crew.words(&crew.answer(200, id, &taken).await), ["signed"]);
         // An answer may bring other things. They are pointed out.
-        let context = sent["contextId"].as_str().unwrap();
-        let more = format!("--conversation {context} --task {id} --state TASK_STATE_COMPLETED");
+        let more = format!("{} --task {id} --state TASK_STATE_COMPLETED", after(&ask));
         let mut done = crew.sign("bob", "ann", &more, "Rowed.");
         done["artifacts"] = json!([{ "artifactId": "a", "parts": [{ "data": 1 }] }]);
         let task = crew.answer(200, id, &done).await;
@@ -637,7 +666,7 @@ mod tests {
         let sent = crew.send(200, &good).await;
         assert_eq!(crew.send(200, &good).await, sent); // sent twice, stored once
         let id = sent["task"]["id"].as_str().unwrap();
-        let more = format!("--conversation c1 --task {id} --state TASK_STATE_FAILED");
+        let more = format!("{} --task {id} --state TASK_STATE_FAILED", after(&good));
         let mut answer = crew.sign("bob", "ann", &more, "No wind.");
         answer["state"] = json!("TASK_STATE_COMPLETED");
         crew.answer(400, id, &answer).await;
@@ -712,18 +741,19 @@ mod tests {
         assert_eq!(mail["signature"], "not checked here"); // the door's word
         assert_eq!(words(&mail), ["signed"]); // the reader's own
 
-        let back = |state: &str, text: &str| json!({ "from": "bob", "to": "ann", "conversation": here, "task": task, "state": state, "text": text });
-        bob.ok("answer", sign("bob", &back("question", "Now?")))
+        // `after` is the id that the inbox shows: the message just read.
+        let back = |mail: &Value, state: &str, text: &str| json!({ "from": "bob", "to": "ann", "conversation": here, "task": task, "after": mail["id"], "state": state, "text": text });
+        bob.ok("answer", sign("bob", &back(&mail, "question", "Now?")))
             .await;
         let mail = ann.ok("inbox", json!({})).await["answers"]["tasks"][0].clone();
         assert_eq!(mail["check"]["last"], true);
         assert_eq!(words(&mail), ["signed"]);
-        let add = json!({ "from": "ann", "to": "bob", "conversation": here, "task": task, "text": "Now." });
+        let add = json!({ "from": "ann", "to": "bob", "conversation": here, "task": task, "after": mail["id"], "text": "Now." });
         ann.ok("send", sign("ann", &add)).await;
         let mail = bob.ok("inbox", json!({})).await["waiting"]["tasks"][0].clone();
         assert_eq!(mail["check"]["place"], "adds");
         assert_eq!(words(&mail), ["signed"]);
-        let done = sign("bob", &back("done", "Rowed."));
+        let done = sign("bob", &back(&mail, "done", "Rowed."));
         bob.ok("answer", done.clone()).await;
         let plain = json!({ "to": "bob", "text": "Thanks.", "conversation": here });
         ann.ok("send", plain).await;
@@ -857,6 +887,7 @@ mod tests {
             ("text", json!(""), "every field is text"),
             ("state", json!("done"), "needs the task"),
             ("task", json!("t"), "needs its conversation"),
+            ("after", json!("m"), "goes with a task"),
         ] {
             let mut slip = ask.clone();
             slip[field] = value;
@@ -864,8 +895,12 @@ mod tests {
             assert!(got.contains(why) && !got.contains("Traceback"), "{got}");
         }
         for (more, why) in [
-            (json!({ "kind": "review" }), "only a new task"),
-            (json!({ "state": "TASK_STATE_COMPLETED" }), "one of taken"),
+            (json!({}), "goes with a task"),
+            (json!({ "after": "m", "kind": "review" }), "only a new task"),
+            (
+                json!({ "after": "m", "state": "TASK_STATE_COMPLETED" }),
+                "one of taken",
+            ),
         ] {
             let mut slip = ask.clone();
             slip["conversation"] = json!("c");
@@ -907,6 +942,11 @@ mod tests {
         let cut = check(&mail[0]);
         assert_eq!(cut[0]["signature"], "failed"); // never "unsigned"
         assert!(cut[0]["note"].as_str().unwrap().contains("read it with"));
+        let mut plain = mail[0].clone();
+        plain["signature"] = json!("unsigned");
+        let cut = check(&plain);
+        assert!(cut[0]["note"].as_str().unwrap().contains("only a part"));
+        assert!(cut[0].get("more").is_none());
         assert_eq!(words_of(&check(&mail[1])), ["signed"]);
         let thread = bob.ok("thread", json!({ "conversation": "c1" })).await;
         assert_eq!(
@@ -1001,9 +1041,11 @@ mod tests {
         );
 
         // One that cannot be read does not hide the others, or itself.
+        let at = thread["messages"][0]["at"].as_str().unwrap();
         for (field, value) in [
             ("data", json!(null)),
-            ("data", json!([{ "oars": 50 }])), // nobody signs this
+            ("at", json!(at.replace('T', "\u{202e}"))), // it turns the text around
+            ("data", json!([{ "oars": 50 }])),          // nobody signs this
             ("id", json!([1])),
             ("to", json!(["bob", "cat"])),
             ("to", json!([])),
@@ -1011,7 +1053,9 @@ mod tests {
         ] {
             let mut bad = thread.clone();
             bad["messages"][0][field] = value;
-            assert_eq!(words_of(&check(&bad))[..2], ["failed", "signed"], "{field}");
+            // The next one signed the true id of the one before it.
+            let next = ["signed", "failed"][usize::from(field == "id")];
+            assert_eq!(words_of(&check(&bad))[..2], ["failed", next], "{field}");
         }
         let mut both = thread.clone();
         both.as_object_mut()
@@ -1020,6 +1064,115 @@ mod tests {
         assert!(refuse(&both.to_string()).contains("in one"));
         for nothing in ["[]", "{}", "7", "x"] {
             assert!(!refuse(nothing).contains("Traceback"));
+        }
+    }
+
+    /// Two questions in one conversation, and the server changes them over.
+    #[tokio::test]
+    async fn a_true_yes_stays_with_its_question() {
+        let crew = Crew::new().await;
+        let mut ids = Vec::new();
+        for (question, answer) in [("Delete the logs?", "Yes."), ("Delete it all?", "No.")] {
+            let ask = crew.sign("ann", "bob", "--conversation c1", question);
+            let sent = crew.send(200, &ask).await["task"].clone();
+            let id = sent["id"].as_str().unwrap();
+            let more = format!("{} --task {id} --state TASK_STATE_COMPLETED", after(&ask));
+            crew.answer(200, id, &crew.sign("bob", "ann", &more, answer))
+                .await;
+            ids.push(id.to_owned());
+        }
+        let mut tasks = crew.get("/tasks").await;
+        assert_eq!(crew.words(&tasks), ["signed"; 4]);
+        let questions = [0, 1].map(|n| tasks["tasks"][n]["history"][0].clone());
+        tasks["tasks"][0]["history"][0] = questions[1].clone();
+        tasks["tasks"][1]["history"][0] = questions[0].clone();
+        assert_eq!(crew.words(&tasks), ["signed", "failed", "signed", "failed"]);
+
+        let bob = App::with_key(&crew.f, "bob", &crew.bob).await;
+        let mut thread = bob.ok("thread", json!({ "conversation": "c1" })).await;
+        assert_eq!(words_of(&theirs(&crew.list(), &thread)), ["signed"; 4]);
+        thread["messages"][0]["task"] = json!(ids[1]);
+        thread["messages"][2]["task"] = json!(ids[0]);
+        let messages = thread["messages"].as_array_mut().unwrap();
+        messages.swap(1, 2);
+        assert_eq!(
+            words_of(&theirs(&crew.list(), &thread)),
+            ["signed", "signed", "failed", "failed"]
+        );
+    }
+
+    /// A message in the middle cannot be left out, and an answer cannot be
+    /// taken for one to a message that its writer had not read.
+    #[tokio::test]
+    async fn what_an_answer_follows_is_signed() {
+        let crew = Crew::new().await;
+        let true_one = crew.talk().await;
+        for (hidden, want) in [
+            (1, ["signed", "failed", "signed"]),
+            (2, ["signed", "signed", "failed"]),
+        ] {
+            let mut lie = true_one.clone();
+            lie["history"].as_array_mut().unwrap().remove(hidden);
+            assert_eq!(crew.words(&lie), want);
+        }
+        let bob = App::with_key(&crew.f, "bob", &crew.bob).await;
+        let mut thread = bob.ok("thread", json!({ "conversation": "c1" })).await;
+        thread["messages"].as_array_mut().unwrap().remove(1);
+        thread["total"] = json!(3);
+        let rows = theirs(&crew.list(), &thread);
+        assert_eq!(words_of(&rows), ["signed", "failed", "signed"]);
+        // A signed row holds only what was signed. The server chose the task's id.
+        assert_eq!(rows[0]["place"], json!({ "opens": { "kind": "review" } }));
+        assert!(rows[0].get("task").is_none() && rows[1].get("task").is_some());
+
+        // Bob answers the first message while Ann adds another.
+        let ask = crew.sign("ann", "bob", "--conversation c2", "Delete it?");
+        let id = crew.send(200, &ask).await["task"]["id"].clone();
+        let id = id.as_str().unwrap();
+        let next = |before: &Value, more: &str| format!("{} --task {id} {more}", after(before));
+        let add = crew.sign("ann", "bob", &next(&ask, ""), "And the copies?");
+        crew.send(200, &add).await;
+        let done = "--state TASK_STATE_COMPLETED";
+        let late = crew.sign("bob", "ann", &next(&ask, done), "Yes.");
+        let why = crew.answer(400, id, &late).await.to_string();
+        assert!(why.contains("read the task again"), "{why}");
+        let good = crew.sign("bob", "ann", &next(&add, done), "Only the first.");
+        let task = crew.answer(200, id, &good).await;
+        assert_eq!(crew.words(&task), ["signed"; 3]);
+        // The time is the signed one, and not the server's.
+        let line = format!("check --key-list {}", crew.list().display());
+        let mut other = task.clone();
+        other["history"][0]["metadata"]["agora.at"] =
+            json!((Utc::now() - TimeDelta::minutes(30)).to_rfc3339());
+        assert_eq!(crew.words(&other), ["signed"; 3]);
+        let at = |task: &Value| json(&line, &task.to_string())[0]["at"].clone();
+        assert_eq!(at(&other), at(&task));
+        // The same question in two tasks, and more after the last answer.
+        let mut twice = json!({ "tasks": [task, task] });
+        twice["tasks"][1]["id"] = json!("other");
+        assert_eq!(crew.words(&twice)[3], "failed");
+        let mut more = task.clone();
+        let mut extra = message("m9", "Yes, all of it.")["message"].clone();
+        extra["contextId"] = json!("c2");
+        extra["metadata"] = task["history"][2]["metadata"].clone();
+        extra["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove(EXTENSION)
+            .unwrap();
+        more["history"].as_array_mut().unwrap().push(extra);
+        assert_eq!(
+            crew.words(&more),
+            ["signed", "signed", "failed", "unsigned"]
+        );
+        // Without the start, it says what is missing.
+        let mut cut = task.clone();
+        cut["history"].as_array_mut().unwrap().remove(0);
+        assert_eq!(crew.words(&cut), ["signed"; 2]);
+        let note = json(&line, &cut.to_string())[0]["note"].clone();
+        let theirs = theirs(&crew.list(), &cut)[0]["note"].clone();
+        for note in [note, theirs] {
+            assert!(note.as_str().unwrap().contains("before it is not shown"));
         }
     }
 
@@ -1108,7 +1261,7 @@ mod tests {
         let sign =
             |key: &str, more: &str| format!("sign --key {} --from ann --to bob {more}", at(key));
         no(&sign("junk", ""), "it is not an Ed25519 private key");
-        let state = "--conversation c --task t --state TASK_STATE_FINE";
+        let state = "--conversation c --task t --after m --state TASK_STATE_FINE";
         no(&sign("key", state), "unknown");
         no(&sign("key", "--task t"), "--conversation");
         no(&sign("key", "--state TASK_STATE_COMPLETED"), "--task");

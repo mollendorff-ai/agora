@@ -523,7 +523,7 @@ impl Core {
         let signature = |m: &Message| m.metadata.as_ref().and_then(|m| m.get(EXTENSION).cloned());
         if signature(&content.message) != signature(msg) {
             return invalid(
-                "this message is here already, with another signature or none: use a new messageId",
+                "this message is here already, with another signature or none. To send it again, send exactly what you sent first",
             );
         }
         Ok(Some(task))
@@ -558,7 +558,14 @@ impl Core {
 
     /// Refuses a signature that does not hold. This catches a slip early. What
     /// makes a message signed is the reader's own check.
-    fn check_signature(&self, t: &TaskRow, msg: &Message, first: bool) -> Outcome<()> {
+    fn check_signature(&self, tx: &Transaction, t: &TaskRow, msg: &Message) -> Outcome<()> {
+        let before: Option<String> = tx
+            .query_row(
+                "SELECT message_id FROM entries WHERE task = ? ORDER BY seq DESC LIMIT 1",
+                [&t.id],
+                |r| r.get(0),
+            )
+            .optional()?;
         let answer = msg.role == Role::Agent;
         let (from, to) = if answer {
             (&t.receiver, &t.sender)
@@ -572,13 +579,13 @@ impl Core {
             task: &t.id,
             kind: &t.kind,
             at: DateTime::from_timestamp_millis(self.store.now()).unwrap_or_default(),
-            first,
+            before: before.as_deref(),
             last: true,
             answer,
             state: &t.state,
         };
         match seen.check(&self.key_list) {
-            (Shown::Failed, why) => invalid(format!(
+            (Shown::Failed, why, _) => invalid(format!(
                 "the signature does not hold: {}",
                 why.unwrap_or_default()
             )),
@@ -701,7 +708,7 @@ impl Core {
             }
             msg.task_id = Some(t.id.clone());
             msg.context_id = Some(t.context.clone());
-            self.check_signature(&t, &msg, new)?;
+            self.check_signature(tx, &t, &msg)?;
             let content = Content {
                 message: msg,
                 artifacts: vec![],
@@ -784,7 +791,7 @@ impl Core {
             t.state = req.state;
             if let Some(msg) = &message {
                 self.check_limits(tx, &call.caller, &t.context)?;
-                self.check_signature(&t, msg, false)?;
+                self.check_signature(tx, &t, msg)?;
             }
             let content = message.map(|message| Content { message, artifacts });
             self.add(tx, &mut t, &call.caller, "respond", content.as_ref())?;
