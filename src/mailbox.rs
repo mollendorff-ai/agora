@@ -4,7 +4,7 @@
 
 use crate::{
     policy::{AgentInfo, Policy, is_name},
-    signature::{EXTENSION, KeyList, Seen, Shown},
+    signature::{EXTENSION, KeyList, Seen, Shown, read},
     store::{Event, Store, record},
 };
 use a2a::{
@@ -559,13 +559,15 @@ impl Core {
     /// Refuses a signature that does not hold. This catches a slip early. What
     /// makes a message signed is the reader's own check.
     fn check_signature(&self, tx: &Transaction, t: &TaskRow, msg: &Message) -> Outcome<()> {
-        let before: Option<String> = tx
-            .query_row(
-                "SELECT message_id FROM entries WHERE task = ? ORDER BY seq DESC LIMIT 1",
-                [&t.id],
-                |r| r.get(0),
-            )
-            .optional()?;
+        if Shown::unchecked(msg) == Shown::Unsigned {
+            return Ok(());
+        }
+        let name = |m: &Message| match m.role {
+            Role::Agent => t.receiver.clone(),
+            _ => t.sender.clone(),
+        };
+        let history = Self::task(tx, t, None, false)?.history.unwrap_or_default();
+        let before: Vec<String> = history.iter().map(|m| read(&name(m), m)).collect();
         let answer = msg.role == Role::Agent;
         let (from, to) = if answer {
             (&t.receiver, &t.sender)
@@ -579,7 +581,8 @@ impl Core {
             task: &t.id,
             kind: &t.kind,
             at: DateTime::from_timestamp_millis(self.store.now()).unwrap_or_default(),
-            before: before.as_deref(),
+            before: &before,
+            whole: true,
             last: true,
             answer,
             state: &t.state,

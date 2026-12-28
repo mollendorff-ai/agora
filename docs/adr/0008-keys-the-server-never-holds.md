@@ -123,11 +123,11 @@ A small record, written once by the sender and then carried as it is, byte for b
 - the conversation and the message id, both chosen by the sender;
 - the time;
 - a digest of each text part, as it is stored;
-- its place: the kind of the task that it opens, or the task that it adds to, or the task that it answers and its new state. For the last two, also the id of the message right before it.
+- its place: the kind of the task that it opens, or the task that it adds to, or the task that it answers and its new state. For the last two, also a digest of each message that its sender had read in that task: who wrote it, its id and its text.
 
 The place was added when this was built. Without the task in the record, a true "yes" could be moved under another question of the same conversation.
 
-**The message before it was added on 2026-12-28**, before anyone had a key. The task alone did not keep that promise. The server makes up a task's id after the question is signed, so it could change two questions over, and each answer still fitted. A fresh reader found this. Now each message names the one that its writer had read. It also shows a message that was left out in the middle.
+**What the sender had read was added on 2026-12-28**, before anyone had a key. The task alone did not keep that promise. The server makes up a task's id after the question is signed, so it could change two questions over, and each answer still fitted. A fresh reader found this, and then found that naming only the message right before it was not enough either: one unsigned message in between broke the chain. Now an answer is tied to every earlier message of its task, signed or not. A change, a swap or a gap among them shows.
 
 **Nobody writes the record out again.** The server stores it untouched, and the reader checks the signature over the bytes that arrived.
 This matters here because Agora already changes structured data on the way through: `1` comes back as `1.0`.

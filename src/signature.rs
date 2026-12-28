@@ -244,23 +244,31 @@ pub struct Record {
     pub place: Place,
 }
 
-/// Where the message goes. Without this, a true "yes" could be moved under
-/// another question. `after` is the id of the message right before it in the
-/// task. The task's id alone is not enough: the server makes it up, so it could
-/// change two questions over.
+/// Where the message goes. `after` is what its sender had read in the task: a
+/// digest of each earlier message, from [`read`]. Without this, a true "yes"
+/// could be moved under another question. The task's id is not enough: the
+/// server makes it up, so it could change two questions over.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum Place {
     /// It opens a task of this kind. The server makes up the task's id later.
     Opens { kind: String },
     /// It adds to a task of the sender's own.
-    Adds { task: String, after: String },
+    Adds { task: String, after: Vec<String> },
     /// It answers a task, and leaves it in this state.
     Answers {
         task: String,
-        after: String,
+        after: Vec<String>,
         state: TaskState,
     },
+}
+
+/// One earlier message in one digest: who wrote it, its id and its text. Its
+/// text parts are joined as the tools show them.
+pub fn read(from: &str, message: &Message) -> String {
+    let texts: Vec<_> = message.parts.iter().filter_map(Part::as_text).collect();
+    let text = texts.join("\n\n");
+    digest(&[from, &message.message_id, &text].map(digest).concat())
 }
 
 pub fn seconds(at: DateTime<Utc>) -> DateTime<Utc> {
@@ -330,8 +338,10 @@ pub struct Seen<'a> {
     pub kind: &'a str,
     /// When it reached the server.
     pub at: DateTime<Utc>,
-    /// The id of the message right before it in its task, if one is shown.
-    pub before: Option<&'a str>,
+    /// The messages before it in its task, each as [`read`] has it.
+    pub before: &'a [String],
+    /// Whether that is surely all of them. If not, the start may be missing.
+    pub whole: bool,
     /// The newest message of its task.
     pub last: bool,
     /// Whether the receiver of the task wrote it.
@@ -368,19 +378,27 @@ impl Seen<'_> {
             return differs("text");
         }
         match &record.place {
-            Place::Opens { kind } if self.before.is_some() || self.answer || kind != self.kind => {
+            Place::Opens { kind } if !self.before.is_empty() || self.answer || kind != self.kind => {
                 differs("kind of message or place for it")
             }
             Place::Adds { task, .. } if self.answer || task != self.task => differs("task"),
             Place::Answers { task, .. } if !self.answer || task != self.task => differs("task"),
             Place::Answers { state, .. } if !self.may_follow(state) => differs("state"),
             Place::Adds { after, .. } | Place::Answers { after, .. }
-                if self.before.is_some_and(|before| before != after) =>
+                if !self.follows(after) =>
             {
-                differs("message before it, so read the task again: another one")
+                Err("its sender had read other messages before it than the ones here. If it is yours, read the task again, and sign again".into())
             }
             _ => Ok(()),
         }
+    }
+
+    /// Whether these are the messages that the sender had read. Only the oldest
+    /// may be missing.
+    fn follows(&self, after: &[String]) -> bool {
+        !after.is_empty()
+            && after.ends_with(self.before)
+            && (!self.whole || after.len() == self.before.len())
     }
 
     /// Whether the task can be where it is now, after an answer that left it in
@@ -432,8 +450,14 @@ impl Seen<'_> {
                 key.from.format("%F")
             )
         });
-        let cut = self.before.is_none() && !matches!(record.place, Place::Opens { .. });
-        let cut = cut.then(|| "the message before it is not shown".to_owned());
+        let missing = match &record.place {
+            Place::Opens { .. } => 0,
+            Place::Adds { after, .. } | Place::Answers { after, .. } => {
+                after.len() - self.before.len()
+            }
+        };
+        let cut =
+            (missing > 0).then(|| format!("earlier messages that are not shown here: {missing}"));
         let notes: Vec<String> = new.into_iter().chain(cut).collect();
         Ok((record, (!notes.is_empty()).then(|| notes.join("; "))))
     }
@@ -630,7 +654,8 @@ pub mod tests {
                 task: "t",
                 kind: "message",
                 at: at(1),
-                before: None,
+                before: &[],
+                whole: false,
                 last,
                 answer: true,
                 state: now,

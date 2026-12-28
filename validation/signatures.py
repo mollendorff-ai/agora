@@ -8,9 +8,12 @@ tests in src/agent.rs compare its answers with those of the Rust program.
   signatures.py sign KEY.pem            a record on standard input, a JWS out
   signatures.py entry KEY.pem           what the crew's key list needs for a first
                                         key; nothing on standard input
-  signatures.py door KEY.pem            for an agent in a chat app: what it will
+  signatures.py door KEY.pem [THREAD.json ...]
+                                        for an agent in a chat app: what it will
                                         send, on standard input; the fields for
-                                        the tool `send` or `answer` out
+                                        the tool `send` or `answer` out. To add
+                                        to a task or answer it, also what the
+                                        tool `thread` gave, all its pages
   signatures.py check KEY-LIST.json     on standard input, a task or a list of
                                         tasks, or what the tool `thread` gave,
                                         or one message of it; one row for each
@@ -125,19 +128,47 @@ def sign(key, typ, payload):
     return f"{signed}.{encode(made.stdout)}"
 
 
-def for_door(key, given):
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def said(sender, name, text):
+    """One earlier message in one digest: who wrote it, its id and its text."""
+    return digest(digest(sender) + digest(name) + digest(text))
+
+
+def reply(given, pages):
+    """What the thread says about an answer: where it goes, and what came before."""
+    pages = [json.loads(Path(page).read_text(), object_pairs_hook=once) for page in pages]
+    messages = [message for page in pages for message in page["messages"]]
+    alike = len({(page["conversation"], page["total"]) for page in pages}) == 1
+    need(alike and len(messages) == pages[0]["total"], "this is not all of one thread")
+    earlier = [m for m in messages if m["task"] == given["task"]]
+    need(earlier, "the thread has no such task")
+    opener, others = earlier[0]["from"], earlier[0]["to"]
+    need(len(others) == 1 and given["from"] in (opener, *others), "the task is not yours")
+    need((given["from"] != opener) == ("state" in given), "an answer has a state, and an addition has none")
+    to = others[0] if given["from"] == opener else opener
+    after = [said(m["from"], m["id"], m["text"]) for m in earlier]
+    return {"to": to, "conversation": pages[0]["conversation"]}, after
+
+
+def for_door(key, given, pages):
     """Signs a message, and returns what to give the tool, field by field."""
     given = json.loads(given, object_pairs_hook=once)
-    fields(given, ("from", "to", "text"), ("conversation", "id", "task", "after", "kind", "state"))
+    answers = isinstance(given, dict) and "task" in given
+    if answers:
+        fields(given, ("from", "text", "task"), ("id", "state"))
+    else:
+        fields(given, ("from", "to", "text"), ("conversation", "id", "kind"))
+    need(answers == bool(pages), "a task and its thread go together, and one of them is missing")
     need(all(isinstance(v, str) and v for v in given.values()), "every field is text")
-    task, state = given.get("task"), given.get("state")
-    need(task or not state, "an answer needs the task")
-    need(not task or "conversation" in given, "a task needs its conversation")
-    need(bool(task) == ("after" in given), "`after` goes with a task: the id of its newest message")
-    need(not task or "kind" not in given, "only a new task has a kind")
+    task, state, after = given.get("task"), given.get("state"), None
     need(not state or state in WORDS, f"the state is one of {', '.join(WORDS)}")
+    if answers:
+        where, after = reply(given, pages)
+        given |= where
     given = {"conversation": str(uuid4()), "id": str(uuid4())} | given
-    after = given.pop("after", None)
     if state:
         place = {"answers": {"task": task, "after": after, "state": WORDS[state]}}
     elif task:
@@ -150,7 +181,7 @@ def for_door(key, given):
         "conversation": given["conversation"],
         "id": given["id"],
         "at": now(),
-        "text": [hashlib.sha256(given["text"].encode()).hexdigest()],
+        "text": [digest(given["text"])],
         "place": place,
     }
     if state:  # `answer` finds these two by the task
@@ -218,7 +249,7 @@ def may_follow(signed, now, last):
     return now == signed or now in later.get(signed, ())
 
 
-def check(agents, task, message, first, before, last):
+def check(agents, task, message, before, whole, last):
     """The word for one message, what to know about its key, and what was signed."""
     data = message.get("metadata") or {}
     if EXTENSION not in data and EXTENSION not in (message.get("extensions") or []):
@@ -243,14 +274,14 @@ def check(agents, task, message, first, before, last):
     need(record["conversation"] == message.get("contextId"), "another conversation")
     need(record["id"] == message["messageId"], "another message id")
     need(all("text" in part for part in message["parts"]), "something that is not text")
-    digests = [hashlib.sha256(p["text"].encode()).hexdigest() for p in message["parts"]]
+    digests = [digest(p["text"]) for p in message["parts"]]
     need(record["text"] == digests, "another text")
 
     need(isinstance(record["place"], dict) and len(record["place"]) == 1, "not one place")
     [(place, where)] = record["place"].items()
     if place == "opens":
         fields(where, ("kind",))
-        need(first and not answer and where["kind"] == fact(task, "kind"), "another place")
+        need(not before and not answer and where["kind"] == fact(task, "kind"), "another place")
     elif place == "adds":
         fields(where, ("task", "after"))
         need(not answer and where["task"] == task["id"], "another task")
@@ -259,12 +290,18 @@ def check(agents, task, message, first, before, last):
         fields(where, ("task", "after", "state"))
         need(answer and where["task"] == task["id"], "another task")
         need(may_follow(where["state"], task["status"]["state"], last), "another state")
-    need(before is None or where.get("after") == before, "another message before it")
-    note = ""
+    notes, after = [], where.get("after", [])
+    if place != "opens":
+        need(isinstance(after, list) and after, "it follows nothing")
+        missing = len(after) - len(before)
+        need(missing >= 0 and after[missing:] == before, "its sender had read other messages")
+        need(not whole or not missing, "messages that its sender had read are not here")
+        if missing:
+            notes = [f"earlier messages that are not shown here: {missing}"]
     if key.get("fresh") and signed - since < timedelta(days=7):
         day = since.astimezone(UTC).date()
-        note = f"the key of {sender} is new since {day}, and no older key vouches for it"
-    return "signed", note, record
+        notes.append(f"the key of {sender} is new since {day}, and no older key vouches for it")
+    return "signed", "; ".join(notes), record
 
 
 def unused(agents, message):
@@ -282,17 +319,22 @@ def unused(agents, message):
 
 # --- What was given: the form of A2A, or what the door's tools show
 #
-# Each reader below returns the task, the message, whether it is the first of its
-# task, the id of the one before it, whether it is the last, the names of what
-# nobody signs, and what else to tell.
+# Each reader below returns the task, the message, the ones before it in the task
+# (the id and the digest of each), whether that is surely all of them, whether it
+# is the last, the names of what nobody signs, and what else to tell.
+
+
+def shown_text(message):
+    return "\n\n".join(part["text"] for part in message["parts"] if "text" in part)
 
 
 def from_a2a(task, messages, number):
     message, more = messages[number], []
     if task.get("artifacts") or not all("text" in p for p in message["parts"]):
         more = ["the message or its task also holds things that nobody signs"]
-    before, last = messages[number - 1]["messageId"] if number else None, len(messages) - 1
-    return task, message, number == 0, before, number == last, more, ""
+    ids = [(fact(m, "from"), m["messageId"], shown_text(m)) for m in messages[:number]]
+    before = [(each[1], said(*each)) for each in ids]
+    return task, message, before, False, number + 1 == len(messages), more, ""
 
 
 def from_door(thread, number):
@@ -321,31 +363,26 @@ def from_door(thread, number):
     beside = [f"nobody signs this: {', '.join(beside)}"] if beside else []
     cut = shown["signature"] != "unsigned" and "more" in shown
     need(not cut, "only a part of it is shown: read it with `thread`")
-    first, last, note = more.get("place") == "opens", more.get("last"), ""
-    before = [m["id"] for m in thread["messages"][:number] if m["task"] == shown["task"]]
+    messages, last, note = thread["messages"], more.get("last"), ""
+    whole = thread.get("total") == len(messages)
+    before = [m for m in messages[:number] if m["task"] == shown["task"]]
+    before = [(m["id"], said(m["from"], m["id"], m["text"])) for m in before]
     if "more" in shown:
         note = "only a part of it is shown"
     if more:
-        first, last, note = position(thread, number, first, last)
-        for said in (shown, thread):
+        later = any(m["task"] == shown["task"] for m in messages[number + 1 :])
+        need(not (last and later), "others of its task come after it")
+        if whole:
+            last = not later
+        else:
+            note = "only the server says what came after it"
+        for told in (shown, thread):
             for name in ("conversation", "kind"):
-                need(said.get(name, more.get(name)) == more.get(name), f"another {name}")
+                need(told.get(name, more.get(name)) == more.get(name), f"another {name}")
         state = SAID.get(more.get("state"))
         need(shown.get("state", state) == state, "another state")
         need(thread.get("tasks", {}).get(shown["task"], state) == state, "another state")
-    return task, message, first, before[-1] if before else None, last, beside, note
-
-
-def position(thread, number, first, last):
-    """Where a message stands in its task, as far as the thread shows it."""
-    tasks = [m["task"] for m in thread["messages"]]
-    here, whole = tasks[number], thread.get("total") == len(tasks)
-    before, after = here in tasks[:number], here in tasks[number + 1 :]
-    need(not (last and after), "others of its task come after it")
-    if not whole:
-        return first, last, "only the server says what came before and after it"
-    need(first or before, "the start of its task is missing")
-    return first, not after, ""
+    return task, message, before, whole, last, beside, note
 
 
 def listed(given):
@@ -368,28 +405,29 @@ def row(agents, seen, read, where):
     """What a reader may rely on, for one message."""
     out, notes, more = {"signature": "failed"}, [], []
     try:
-        task, message, first, before, last, more, alone = read(*where)
+        task, message, before, whole, last, more, alone = read(*where)
         sender, opener = fact(message, "from"), fact(task, "from")
-        texts = [part["text"] for part in message["parts"] if "text" in part]
         out |= {
             "from": sender,
             "to": [opener if sender != opener else fact(task, "to")],
             "at": fact(message, "at"),
             "task": task["id"],
             "id": message["messageId"],
-            "text": "\n\n".join(texts),
+            "text": shown_text(message),
         }
         name = (sender, message["messageId"])
         twice = name in seen
         seen.add(name)
-        word, note, record = check(agents, task, message, first, before, last)
+        word, note, record = check(agents, task, message, [b[1] for b in before], whole, last)
         need(word != "signed" or not twice, "the server shows it twice")
         notes = [note, alone]
         if record:  # only what the sender signed, and no word of the server's
             at = time(record["at"]).astimezone(UTC).isoformat().replace("+00:00", "Z")
-            out = record | {"at": at, "text": out["text"]}
-            if before is None and "opens" not in record["place"] and not alone:
-                notes.append("the message before it is not shown")
+            [(place, facts)] = record["place"].items()
+            facts = {name: value for name, value in facts.items() if name != "after"}
+            out = record | {"at": at, "text": out["text"], "place": {place: facts}}
+            if before:  # instead of digests, the messages that they stand for
+                out["follows"] = [b[0] for b in before]
         out["signature"] = word
     except (Wrong, ValueError) as error:
         notes = [str(error)]
@@ -402,7 +440,7 @@ def row(agents, seen, read, where):
     return out
 
 
-def main(command, path):
+def main(command, path, *pages):
     if command == "entry":
         print(json.dumps({"key": public(path), "from": now(), "fresh": True}, indent=2))
         return
@@ -411,7 +449,7 @@ def main(command, path):
         print(sign(path, "agora-message", given))
         return
     if command == "door":
-        print(json.dumps(for_door(path, given), indent=2, ensure_ascii=False))
+        print(json.dumps(for_door(path, given, pages), indent=2, ensure_ascii=False))
         return
     agents, seen = load(path), set()
     given = json.loads(given, object_pairs_hook=once)
@@ -423,7 +461,8 @@ def main(command, path):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("entry", "sign", "door", "check"):
+    names, more = ("entry", "sign", "door", "check"), sys.argv[3:]
+    if len(sys.argv) < 3 or sys.argv[1] not in names or (more and sys.argv[1] != "door"):
         sys.exit(__doc__)
     try:
         main(*sys.argv[1:])
