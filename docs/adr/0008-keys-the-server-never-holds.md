@@ -127,7 +127,7 @@ A small record, written once by the sender and then carried as it is, byte for b
 
 The place was added when this was built. Without the task in the record, a true "yes" could be moved under another question of the same conversation.
 
-**What the sender had read was added on 2026-12-28**, before anyone had a key. The task alone did not keep that promise. The server makes up a task's id after the question is signed, so it could change two questions over, and each answer still fitted. A fresh reader found this, and then found that naming only the message right before it was not enough either: one unsigned message in between broke the chain. Now an answer is tied to every earlier message of its task, signed or not. A change, a swap or a gap among them shows.
+**What the sender had read was added on 2026-12-28**, before anyone had a key. The task alone did not keep that promise. The server makes up a task's id after the question is signed, so it could change two questions over, and each answer still fitted. A fresh reader found this, and then found that naming only the message right before it was not enough either: one unsigned message in between broke the chain. Now an answer is tied to the text of every earlier message of its task, signed or not. A changed text, a swap or a gap among them shows. Structured data and artifacts are not covered, for the reason below.
 
 **Nobody writes the record out again.** The server stores it untouched, and the reader checks the signature over the bytes that arrived.
 This matters here because Agora already changes structured data on the way through: `1` comes back as `1.0`.

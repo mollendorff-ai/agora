@@ -285,7 +285,8 @@ fn check_task(list: &KeyList, task: &Task, seen: &mut HashSet<(String, String)>)
             state: &task.status.state,
         }
         .check(list);
-        if !seen.insert((from.clone(), message.message_id.clone())) && shown == Shown::Signed {
+        // Signed or not: an answer names what it follows by its id.
+        if !seen.insert((from.clone(), message.message_id.clone())) {
             (shown, note) = (
                 Shown::Failed,
                 Some("the server shows this message twice".into()),
@@ -999,7 +1000,7 @@ mod tests {
             assert!(got.contains(why), "{got}");
         }
         python("check", &crew.list(), "{}").unwrap_err();
-        let (good, _, usage) = run_python("check", &[&crew.list(), &key], "{}");
+        let (good, _, usage) = run_python("entry", &[&crew.list(), &key], "{}");
         assert!(!good && usage.contains("signatures.py check"));
     }
 
@@ -1044,6 +1045,40 @@ mod tests {
             json!(["one", "two"])
         );
         assert_eq!(words_of(&check(&thread)), ["signed"; 2]);
+
+        // Both programs take the two parts as one text when they answer.
+        let id = mail[1]["task"].as_str().unwrap();
+        let task = crew.get(&format!("/tasks/{id}")).await;
+        let question = "--state TASK_STATE_INPUT_REQUIRED";
+        let back = crew.reply("bob", "ann", &task, question, "Three?");
+        let task = crew.answer(200, id, &back).await;
+        assert_eq!(crew.words(&task), ["signed"; 2]);
+        let read = json!({ "conversation": "c1" });
+        let done = json!({ "from": "bob", "task": id, "state": "done", "text": "Two." });
+        let pages = [bob.ok("thread", read.clone()).await];
+        let done = crew.door("bob", &done, &[&pages[0]]).unwrap();
+        bob.ok("answer", done).await;
+        let thread = bob.ok("thread", read).await;
+        assert_eq!(words_of(&check(&thread)), ["signed"; 4]);
+
+        // A long thread comes in pages. Together they are checked as a whole.
+        let mut files = vec![crew.list()];
+        for (number, messages) in [0..2, 2..4].into_iter().enumerate() {
+            let mut page = thread.clone();
+            page["messages"] = json!(thread["messages"].as_array().unwrap()[messages]);
+            files.push(crew.dir.path().join(format!("part{number}")));
+            std::fs::write(&files[number + 1], page.to_string()).unwrap();
+        }
+        let files: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+        let (good, out, wrong) = run_python("check", &files, "");
+        assert!(good && !out.contains("not shown") && !out.contains("only the server"));
+        assert_eq!(
+            out.matches(r#""signature": "signed""#).count(),
+            4,
+            "{wrong}"
+        );
+        let (good, _, wrong) = run_python("check", &files[..2], "");
+        assert!(!good && wrong.contains("not all of one thread"), "{wrong}");
     }
 
     /// What a fresh reader found on 2026-12-28, when the program in Python
@@ -1300,6 +1335,32 @@ mod tests {
         let theirs = theirs(&crew.list(), &cut)[0]["note"].clone();
         for note in [note, theirs] {
             assert!(note.as_str().unwrap().contains("not shown here: 1"));
+        }
+    }
+
+    /// Two questions with one id: the answer would point at both.
+    #[tokio::test]
+    async fn one_id_stands_for_one_message() {
+        let crew = Crew::new().await;
+        let task = crew.talk().await;
+        for (signed, first) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut shown = json!({ "tasks": [task, task] });
+            let mut copy = task["history"][0].clone();
+            let plain = |message: &mut Value| {
+                let message = message.as_object_mut().unwrap();
+                message.remove("extensions").unwrap();
+                let metadata = message["metadata"].as_object_mut().unwrap();
+                metadata.remove(EXTENSION).unwrap();
+            };
+            plain(&mut copy);
+            copy["parts"][0]["text"] = json!("Delete the live database?");
+            let (one, other) = if first { (0, 1) } else { (1, 0) };
+            shown["tasks"][one]["history"] = json!([copy]);
+            if !signed {
+                plain(&mut shown["tasks"][other]["history"][0]);
+            }
+            let words = crew.words(&shown);
+            assert!(words.contains(&"failed".to_owned()), "{signed} {first}");
         }
     }
 

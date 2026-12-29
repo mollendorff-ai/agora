@@ -14,10 +14,13 @@ tests in src/agent.rs compare its answers with those of the Rust program.
                                         the tool `send` or `answer` out. To add
                                         to a task or answer it, also what the
                                         tool `thread` gave, all its pages
-  signatures.py check KEY-LIST.json     on standard input, a task or a list of
+  signatures.py check KEY-LIST.json [THREAD.json ...]
+                                        on standard input, a task or a list of
                                         tasks, or what the tool `thread` gave,
-                                        or one message of it; one row for each
-                                        message out, and an error if one failed
+                                        or one message of it. Or the pages of a
+                                        long thread, each in a file. One row for
+                                        each message out, and an error if one
+                                        failed
 
 Read what `check` prints, and not what it was given. Only that was checked.
 """
@@ -137,20 +140,26 @@ def said(sender, name, text):
     return digest(digest(sender) + digest(name) + digest(text))
 
 
-def reply(given, pages):
-    """What the thread says about an answer: where it goes, and what came before."""
+def joined(pages):
+    """One thread, from the files with its pages."""
     pages = [json.loads(Path(page).read_text(), object_pairs_hook=once) for page in pages]
     messages = [message for page in pages for message in page["messages"]]
     alike = len({(page["conversation"], page["total"]) for page in pages}) == 1
     need(alike and len(messages) == pages[0]["total"], "this is not all of one thread")
-    earlier = [m for m in messages if m["task"] == given["task"]]
+    return pages[0] | {"messages": messages}
+
+
+def reply(given, pages):
+    """What the thread says about an answer: where it goes, and what came before."""
+    thread = joined(pages)
+    earlier = [m for m in thread["messages"] if m["task"] == given["task"]]
     need(earlier, "the thread has no such task")
     opener, others = earlier[0]["from"], earlier[0]["to"]
     need(len(others) == 1 and given["from"] in (opener, *others), "the task is not yours")
     need((given["from"] != opener) == ("state" in given), "an answer has a state, and an addition has none")
     to = others[0] if given["from"] == opener else opener
     after = [said(m["from"], m["id"], m["text"]) for m in earlier]
-    return {"to": to, "conversation": pages[0]["conversation"]}, after
+    return {"to": to, "conversation": thread["conversation"]}, after
 
 
 def for_door(key, given, pages):
@@ -416,10 +425,9 @@ def row(agents, seen, read, where):
             "text": shown_text(message),
         }
         name = (sender, message["messageId"])
-        twice = name in seen
+        need(name not in seen, "the server shows two messages with this id")
         seen.add(name)
         word, note, record = check(agents, task, message, [b[1] for b in before], whole, last)
-        need(word != "signed" or not twice, "the server shows it twice")
         notes = [note, alone]
         if record:  # only what the sender signed, and no word of the server's
             at = time(record["at"]).astimezone(UTC).isoformat().replace("+00:00", "Z")
@@ -444,7 +452,7 @@ def main(command, path, *pages):
     if command == "entry":
         print(json.dumps({"key": public(path), "from": now(), "fresh": True}, indent=2))
         return
-    given = sys.stdin.buffer.read()
+    given = b"" if command == "check" and pages else sys.stdin.buffer.read()
     if command == "sign":
         print(sign(path, "agora-message", given))
         return
@@ -452,7 +460,7 @@ def main(command, path, *pages):
         print(json.dumps(for_door(path, given, pages), indent=2, ensure_ascii=False))
         return
     agents, seen = load(path), set()
-    given = json.loads(given, object_pairs_hook=once)
+    given = joined(pages) if pages else json.loads(given, object_pairs_hook=once)
     need(isinstance(given, dict), "this is not a task, a list of tasks or a thread")
     rows = [row(agents, seen, *each) for each in listed(given)]
     print(json.dumps(rows, indent=2, ensure_ascii=False))
@@ -462,7 +470,7 @@ def main(command, path, *pages):
 
 if __name__ == "__main__":
     names, more = ("entry", "sign", "door", "check"), sys.argv[3:]
-    if len(sys.argv) < 3 or sys.argv[1] not in names or (more and sys.argv[1] != "door"):
+    if len(sys.argv) < 3 or sys.argv[1] not in names or (more and sys.argv[1] in names[:2]):
         sys.exit(__doc__)
     try:
         main(*sys.argv[1:])
