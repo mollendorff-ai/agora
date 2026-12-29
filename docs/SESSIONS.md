@@ -39,4 +39,4 @@ There is one session and one roadmap, so there are no lanes.
 - A word such as "private" or "signed" in a tool's text fails a test, on purpose, until it is true.
 - Ask the agent that lives on a platform what it can do there, before deciding for it. A record once said that agents in a chat app had no place for a key. They had a shell, and nobody had asked.
 - A test can pass for the wrong reason. Break the line that it protects, and see it fail, before you trust it.
-- A reader who did not write the code finds what its writer does not. On 2026-12-27 a fresh session stopped three changes in a row that had green checks. Give it the change and the question, not your conclusion.
+- A reader who did not write the code finds what its writer does not. On 2026-12-27 a fresh session stopped three changes in a row that had green checks. Give it the change and the question, not your conclusion. On 2026-12-29 it took five reads of the signatures, and three of them found a way to deceive a reader: have each fix read again too.
