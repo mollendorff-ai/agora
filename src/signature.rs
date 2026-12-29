@@ -244,17 +244,31 @@ pub struct Record {
     pub place: Place,
 }
 
-/// Where the message goes. Without this, a true "yes" could be moved under
-/// another question.
+/// Where the message goes. `after` is what its sender had read in the task: a
+/// digest of each earlier message, from [`read`]. Without this, a true "yes"
+/// could be moved under another question. The task's id is not enough: the
+/// server makes it up, so it could change two questions over.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum Place {
     /// It opens a task of this kind. The server makes up the task's id later.
     Opens { kind: String },
     /// It adds to a task of the sender's own.
-    Adds { task: String },
+    Adds { task: String, after: Vec<String> },
     /// It answers a task, and leaves it in this state.
-    Answers { task: String, state: TaskState },
+    Answers {
+        task: String,
+        after: Vec<String>,
+        state: TaskState,
+    },
+}
+
+/// One earlier message in one digest: who wrote it, its id and its text. Its
+/// text parts are joined as the tools show them.
+pub fn read(from: &str, message: &Message) -> String {
+    let texts: Vec<_> = message.parts.iter().filter_map(Part::as_text).collect();
+    let text = texts.join("\n\n");
+    digest(&[from, &message.message_id, &text].map(digest).concat())
 }
 
 pub fn seconds(at: DateTime<Utc>) -> DateTime<Utc> {
@@ -324,8 +338,10 @@ pub struct Seen<'a> {
     pub kind: &'a str,
     /// When it reached the server.
     pub at: DateTime<Utc>,
-    /// The first message of its task.
-    pub first: bool,
+    /// The messages before it in its task, each as [`read`] has it.
+    pub before: &'a [String],
+    /// Whether that is surely all of them. If not, the start may be missing.
+    pub whole: bool,
     /// The newest message of its task.
     pub last: bool,
     /// Whether the receiver of the task wrote it.
@@ -362,14 +378,27 @@ impl Seen<'_> {
             return differs("text");
         }
         match &record.place {
-            Place::Opens { kind } if !self.first || self.answer || kind != self.kind => {
+            Place::Opens { kind } if !self.before.is_empty() || self.answer || kind != self.kind => {
                 differs("kind of message or place for it")
             }
-            Place::Adds { task } if self.answer || task != self.task => differs("task"),
+            Place::Adds { task, .. } if self.answer || task != self.task => differs("task"),
             Place::Answers { task, .. } if !self.answer || task != self.task => differs("task"),
             Place::Answers { state, .. } if !self.may_follow(state) => differs("state"),
+            Place::Adds { after, .. } | Place::Answers { after, .. }
+                if !self.follows(after) =>
+            {
+                Err("its sender had read other messages before it than the ones here. If it is yours, read the task again, and sign again".into())
+            }
             _ => Ok(()),
         }
+    }
+
+    /// Whether these are the messages that the sender had read. Only the oldest
+    /// may be missing.
+    fn follows(&self, after: &[String]) -> bool {
+        !after.is_empty()
+            && after.ends_with(self.before)
+            && (!self.whole || after.len() == self.before.len())
     }
 
     /// Whether the task can be where it is now, after an answer that left it in
@@ -387,21 +416,21 @@ impl Seen<'_> {
             )
     }
 
-    /// Checks the signature. Returns the word for the reader, and what else to
-    /// tell: why it failed, or what to know about a key.
-    pub fn check(&self, list: &KeyList) -> (Shown, Option<String>) {
+    /// Checks the signature. Returns the word for the reader, what else to tell
+    /// (why it failed, or what to know), and what was signed if it holds.
+    pub fn check(&self, list: &KeyList) -> (Shown, Option<String>, Option<Record>) {
         match carried(self.message).and_then(|jws| jws.map(|j| self.verify(j, list)).transpose()) {
-            Ok(Some(note)) => (Shown::Signed, note),
-            Err(why) => (Shown::Failed, Some(why)),
+            Ok(Some((record, note))) => (Shown::Signed, note, Some(record)),
+            Err(why) => (Shown::Failed, Some(why), None),
             Ok(None) => {
                 let has_key = list.of_agent(self.from).iter().any(|k| k.covers(self.at));
                 let note = format!("{} has a key to sign with, and did not use it", self.from);
-                (Shown::Unsigned, has_key.then_some(note))
+                (Shown::Unsigned, has_key.then_some(note), None)
             }
         }
     }
 
-    fn verify(&self, jws: &str, list: &KeyList) -> Result<Option<String>, String> {
+    fn verify(&self, jws: &str, list: &KeyList) -> Result<(Record, Option<String>), String> {
         let (kid, record): (_, Record) = open(jws, MESSAGE)?;
         let Some(key) = list.of_agent(self.from).iter().find(|k| k.key == kid) else {
             return Err(format!("the key list has no such key for {}", self.from));
@@ -414,13 +443,23 @@ impl Seen<'_> {
         }
         self.matches(&record)?;
         let new = key.fresh && record.at - key.from < FRESH;
-        Ok(new.then(|| {
+        let new = new.then(|| {
             format!(
                 "the key of {} is new since {}, and no older key vouches for it",
                 self.from,
                 key.from.format("%F")
             )
-        }))
+        });
+        let missing = match &record.place {
+            Place::Opens { .. } => 0,
+            Place::Adds { after, .. } | Place::Answers { after, .. } => {
+                after.len() - self.before.len()
+            }
+        };
+        let cut =
+            (missing > 0).then(|| format!("earlier messages that are not shown here: {missing}"));
+        let notes: Vec<String> = new.into_iter().chain(cut).collect();
+        Ok((record, (!notes.is_empty()).then(|| notes.join("; "))))
     }
 }
 
@@ -615,7 +654,8 @@ pub mod tests {
                 task: "t",
                 kind: "message",
                 at: at(1),
-                first: false,
+                before: &[],
+                whole: false,
                 last,
                 answer: true,
                 state: now,

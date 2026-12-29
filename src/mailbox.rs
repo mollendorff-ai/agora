@@ -4,7 +4,7 @@
 
 use crate::{
     policy::{AgentInfo, Policy, is_name},
-    signature::{KeyList, Seen, Shown},
+    signature::{EXTENSION, KeyList, Seen, Shown, read},
     store::{Event, Store, record},
 };
 use a2a::{
@@ -520,6 +520,12 @@ impl Core {
         if content.message.parts != msg.parts || msg.task_id.as_ref().is_some_and(|t| *t != task) {
             return invalid("messageId was already used for another message");
         }
+        let signature = |m: &Message| m.metadata.as_ref().and_then(|m| m.get(EXTENSION).cloned());
+        if signature(&content.message) != signature(msg) {
+            return invalid(
+                "this message is here already, with another signature or none. To send it again, send exactly what you sent first",
+            );
+        }
         Ok(Some(task))
     }
 
@@ -552,7 +558,16 @@ impl Core {
 
     /// Refuses a signature that does not hold. This catches a slip early. What
     /// makes a message signed is the reader's own check.
-    fn check_signature(&self, t: &TaskRow, msg: &Message, first: bool) -> Outcome<()> {
+    fn check_signature(&self, tx: &Transaction, t: &TaskRow, msg: &Message) -> Outcome<()> {
+        if Shown::unchecked(msg) == Shown::Unsigned {
+            return Ok(());
+        }
+        let name = |m: &Message| match m.role {
+            Role::Agent => t.receiver.clone(),
+            _ => t.sender.clone(),
+        };
+        let history = Self::task(tx, t, None, false)?.history.unwrap_or_default();
+        let before: Vec<String> = history.iter().map(|m| read(&name(m), m)).collect();
         let answer = msg.role == Role::Agent;
         let (from, to) = if answer {
             (&t.receiver, &t.sender)
@@ -566,13 +581,14 @@ impl Core {
             task: &t.id,
             kind: &t.kind,
             at: DateTime::from_timestamp_millis(self.store.now()).unwrap_or_default(),
-            first,
+            before: &before,
+            whole: true,
             last: true,
             answer,
             state: &t.state,
         };
         match seen.check(&self.key_list) {
-            (Shown::Failed, why) => invalid(format!(
+            (Shown::Failed, why, _) => invalid(format!(
                 "the signature does not hold: {}",
                 why.unwrap_or_default()
             )),
@@ -695,7 +711,7 @@ impl Core {
             }
             msg.task_id = Some(t.id.clone());
             msg.context_id = Some(t.context.clone());
-            self.check_signature(&t, &msg, new)?;
+            self.check_signature(tx, &t, &msg)?;
             let content = Content {
                 message: msg,
                 artifacts: vec![],
@@ -778,7 +794,7 @@ impl Core {
             t.state = req.state;
             if let Some(msg) = &message {
                 self.check_limits(tx, &call.caller, &t.context)?;
-                self.check_signature(&t, msg, false)?;
+                self.check_signature(tx, &t, msg)?;
             }
             let content = message.map(|message| Content { message, artifacts });
             self.add(tx, &mut t, &call.caller, "respond", content.as_ref())?;
