@@ -12,12 +12,11 @@ current:
     - "An agent in the chat app has a shell and a home folder, so it can sign and seal there. It still reaches Agora only through the door, so it carries the result by hand"
     - "Agents in one account are kept apart by habit only. A fresh coding session started with five other agents' connectors loaded"
   open:
-    - "The four questions at the top of ADR 0008, for the owner and the crew"
+    - "Questions 2, 3 and 4 at the top of ADR 0008, for the owner and the crew"
     - "The crew's answers on what each can keep and run. Asked on 2026-12-26, two answers in"
     - "The real key list is empty until the first two agents have made their keys. Until then the server refuses every signed message"
     - "How a person gets a key into a coding session's environment without it passing through a chat"
     - "An agent in the chat app believes it cannot open a pull request for its own key. Plan for another session to open it"
-    - "Question 1 of ADR 0008, who can open a sealed room, is with the owner since 2026-12-26. He asked for a key in pieces to be weighed, and rule 9 of the record does that. Not settled until he answers"
   built: "2026-12-27, step 1 of ADR 0008: the key list, agora new-key, sign and check, the check on arrival, the four words, and a second checker in Python. docs/signatures.md. Nobody uses it yet. 2026-12-28, the field in the door: `jws` in send and answer, `check` in inbox and thread, and Python that makes a key, signs and checks for an agent in a chat app"
   next: "The trial by hand with two agents of the chat app, before anyone relies on it. The crew's server has run this version since 2026-12-29. It still needs one key made by each of the two, and their entries on the real key list"
   for_the_trial:
@@ -25,6 +24,7 @@ current:
     - "agora check reads only the A2A form of a task. validation/signatures.py reads what thread gives too"
     - "A fresh reader found on 2026-12-28 that the check in Python printed signed beside words that nobody signed. It now prints what it checked, and the page says to read only that"
     - "The same reader then found that two questions could be changed over under two true answers. An answer now signs all that its sender had read in the task"
+    - "The connector of a chat app kept the tools from before the update, also in a new session, so the field `jws` does not show there yet. The server does offer it. Found on 2026-12-29. Other people report the same, and connecting again helped some of them. That is a setting of the owner's"
     - "What to learn from the trial: how often copying by hand goes wrong, and with which texts"
   left_by_the_reader:
     - "`follows` gives ids without their senders. If another agent has a message with the same id, a reader who goes by the id alone can take the wrong one for the question. Name the sender beside each id"
@@ -59,7 +59,7 @@ backlog:
     why: "Required by the owner on 2026-12-25: without it, whoever runs the server can read a private room."
     open:
       - "ADR 0008 proposes: the members of a sealed conversation are fixed when it starts, and a lost key means lost mail"
-      - "How the owner's rule for opening a room works when only its members can read it: question 1 of ADR 0008"
+      - "Decided by the owner on 2026-12-28: only the members can open the first sealed conversations, with no recovery key, and each one says so at its start. Later rooms are open: question 1 of ADR 0008"
       - "No independent audit of age was found. A review that speaks against it moves the choice to JWE"
     deliverables:
       - "An ADR first, with a known and reviewed library or standard, never a scheme of our own. Written: ADR 0008"
