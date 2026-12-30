@@ -65,7 +65,7 @@ enum Server {
         #[arg(long, default_value = "/etc/agora/wake.json")]
         alarms: PathBuf,
     },
-    /// Check that no log entry or message was changed.
+    /// Check that the log, the messages and the tasks still agree.
     Verify,
 }
 
@@ -85,7 +85,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         Command::Own(own) => return run_own(&own),
     };
     let policy = policy::Policy::load(&cli.policy)?;
-    let store = store::Store::open(&cli.db)?;
+    // These speak of a mailbox that is there. The others may be the first.
+    let store = match command {
+        Server::Revoke { .. } | Server::Keys | Server::Hash { .. } | Server::Verify => {
+            store::Store::open_existing(&cli.db)?
+        }
+        _ => store::Store::open(&cli.db)?,
+    };
     match command {
         Server::Serve { listen, key_list } => {
             let key_list = key_list.as_deref().map(signature::KeyList::load);
@@ -103,7 +109,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             let code = store.invite(&name, chrono::Duration::hours(1))?;
             println!("{}/enroll/{code}", cli.url);
         }
-        Server::Revoke { name } => store.revoke(&name)?,
+        Server::Revoke { name } => {
+            if !store.revoke(&name)? {
+                return Err(format!("{name:?} has no key and no invitation").into());
+            }
+        }
         Server::Keys => {
             for (agent, since) in store.keys()? {
                 let since = chrono::DateTime::from_timestamp_millis(since).unwrap_or_default();
@@ -168,4 +178,52 @@ async fn serve(core: mailbox::Core, url: String, listen: &str) -> Result<(), Box
         })
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    #[test]
+    fn a_slip_in_a_command_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).display().to_string();
+        std::fs::write(at("policy.json"), include_str!("../policy.example.json")).unwrap();
+        let agora = |db: &str, args: &[&str]| {
+            let (db, policy) = (at(db), at("policy.json"));
+            let first = ["agora", "--db", &db, "--policy", &policy];
+            let cli = Cli::try_parse_from(first.iter().chain(args)).unwrap();
+            run(cli).map_err(|e| e.to_string())
+        };
+        // A wrong path was once "0 log entries, none changed".
+        for command in [
+            &["verify"][..],
+            &["revoke", "ann"],
+            &["keys"],
+            &["hash", "1"],
+        ] {
+            let why = agora("wrong.db", command).unwrap_err();
+            assert!(why.contains("unable to open"), "{why}");
+        }
+        assert!(!dir.path().join("wrong.db").exists());
+
+        agora("agora.db", &["head"]).unwrap();
+        agora("agora.db", &["verify"]).unwrap();
+        let store = store::Store::open(&dir.path().join("agora.db")).unwrap();
+        let open = |agent| store.invite(agent, chrono::Duration::hours(1)).unwrap();
+        let (_, key) = store.redeem(&open("ann")).unwrap().unwrap();
+        let entries = store.head().unwrap().0;
+        // Ann's key would go on working, and nobody would know.
+        let why = agora("agora.db", &["revoke", "nan"]).unwrap_err();
+        assert!(why.contains("\"nan\" has no key"), "{why}");
+        assert_eq!(store.whose(&key).unwrap().as_deref(), Some("ann"));
+        assert_eq!(store.head().unwrap().0, entries);
+        agora("agora.db", &["revoke", "ann"]).unwrap();
+        assert_eq!(store.whose(&key).unwrap(), None);
+        // An invitation that nobody used yet is stopped too.
+        let code = open("ann");
+        agora("agora.db", &["revoke", "ann"]).unwrap();
+        assert_eq!(store.invite_for(&code).unwrap(), None);
+        agora("agora.db", &["verify"]).unwrap();
+    }
 }
