@@ -372,7 +372,8 @@ impl Core {
 
     /// Every message of a conversation that the caller may see, oldest first,
     /// each with its task. Someone else's conversation looks the same as one
-    /// that does not exist: empty.
+    /// that does not exist: empty. Only [`Self::send`] tells them apart, and
+    /// only to someone who knows the id.
     pub fn thread(&self, call: &Call, context: &str) -> Outcome<Vec<(Task, Content)>> {
         let mut filter = self.visible(call);
         filter.add("context = ?", [context.to_owned().into()]);
@@ -967,6 +968,9 @@ mod tests {
         let here = |id: &str| message_with(id, "x", &json!({ "contextId": "c1" }));
 
         let first = f.post(200, &ann, &to("bob"), &here("m1")).await;
+        // Being somewhere else is not being here.
+        f.post(200, &cat, &to("ann"), &message("m2", "Elsewhere"))
+            .await;
         for name in ["ann", "bob"] {
             let out = f.post(403, &cat, &to(name), &here("m1")).await;
             assert!(out.contains("not in this conversation"), "{out}");
@@ -977,8 +981,6 @@ mod tests {
                 .contains("cat")
         );
         f.post(200, &bob, &to("ann"), &here("m2")).await;
-        f.post(200, &cat, &to("ann"), &message("m2", "Elsewhere"))
-            .await;
         // A member can bring someone in.
         f.post(200, &bob, &to("cat"), &here("m3")).await;
         f.post(200, &cat, &to("ann"), &here("m4")).await;

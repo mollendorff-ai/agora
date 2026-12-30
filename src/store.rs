@@ -4,6 +4,7 @@
 //! before it, so a changed or removed entry breaks the chain. It holds a digest
 //! of each message and not the message itself. How long message text is kept,
 //! and who can read it, can therefore change later without breaking the chain.
+//! Today nothing is removed, so `verify` reports a message that is missing.
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{
@@ -301,9 +302,11 @@ impl Store {
 
     /// Walks the whole log and checks each hash and each link. Then compares
     /// with the log what is stored beside it: who wrote each message, in which
-    /// task, its id and its text, and what each task says about itself. A
-    /// change of the whole log at once shows only against a hash of it that is
-    /// kept elsewhere.
+    /// task, its id and its text, and what each task says about itself.
+    ///
+    /// Whoever rewrites the log from some entry to its end, or cuts its end
+    /// off, is found only with a hash that is kept elsewhere. Keys,
+    /// invitations and wake-ups are not compared.
     pub fn verify(&self) -> std::result::Result<i64, String> {
         self.read(|db| {
             // One view of everything, while the server goes on writing.
@@ -608,6 +611,28 @@ mod tests {
             let why = store.verify().unwrap_err();
             assert_eq!(why, format!("log entry {number} was changed"));
         }
+    }
+
+    #[test]
+    fn verify_misses_no_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("agora.db")).unwrap();
+        store.invite("ann", chrono::Duration::hours(1)).unwrap();
+        // The first entry says that it is the second, and its hash is right.
+        let entry = LogEntry {
+            seq: 2,
+            ..LogEntry::default()
+        };
+        store
+            .write(|tx| {
+                tx.execute_batch("DROP TRIGGER log_no_delete; DELETE FROM log")?;
+                tx.execute(
+                    "INSERT INTO log VALUES (2, 0, '', '', '', '', '', '', ?)",
+                    [entry.hash()],
+                )
+            })
+            .unwrap();
+        assert_eq!(store.verify(), Err("log entry 1 is missing".into()));
     }
 
     /// The command runs beside the server. Mail that arrives while it reads is
