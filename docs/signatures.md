@@ -210,7 +210,7 @@ The task's id alone would not be enough. The server makes it up, so it could cha
 **There is one form for each thing**, so that two programs never disagree about one message:
 
 - The header and the record are JSON in UTF-8. No field is there twice, and an object is never written as a list. Spaces, the order of the fields and escapes are free.
-- A time is `2027-01-01T12:00:00Z`: UTC, whole seconds, with `T` and `Z`, in the years 0001 to 9999, and never a 60th second. That holds for `agora.at` and for the key list too.
+- A time is `2027-01-01T12:00:00Z`: UTC, whole seconds, with `T` and `Z`, in the years 0001 to 9999, and never with `:60` for the seconds. That holds for `agora.at` and for the key list too.
 - A digest has 64 lower-case hex digits.
 - `STATE` is `TASK_STATE_WORKING`, `TASK_STATE_INPUT_REQUIRED`, `TASK_STATE_COMPLETED`, `TASK_STATE_FAILED` or `TASK_STATE_REJECTED`.
 - A public key is a point on the curve in its one right form, and not one of the weak ones, for which many signatures fit. The first 32 bytes of a signature are such a point too.
