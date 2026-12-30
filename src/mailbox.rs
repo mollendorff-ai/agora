@@ -531,15 +531,17 @@ impl Core {
         state: Option<&TaskState>,
         artifacts: &[Artifact],
     ) -> Outcome<Option<String>> {
-        let before: Option<(String, String, String)> = tx
+        let before: Option<(String, String, String, bool)> = tx
             .query_row(
-                "SELECT e.task, e.content, l.detail FROM entries e JOIN log l USING (seq)
+                "SELECT e.task, e.content, l.detail,
+                    EXISTS (SELECT 1 FROM entries WHERE task = e.task AND seq < e.seq)
+                 FROM entries e JOIN log l USING (seq)
                  WHERE e.author = ? AND e.message_id = ?",
                 [author, &msg.message_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some((task, raw, detail)) = before else {
+        let Some((task, raw, detail, added)) = before else {
             return Ok(None);
         };
         let content: Content = serde_json::from_str(&raw)?;
@@ -557,12 +559,18 @@ impl Core {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect::<BTreeMap<_, _>>()
         };
+        let names = |list: &Option<Vec<String>>| {
+            let all = list.iter().flatten().filter(|e| *e != EXTENSION);
+            all.cloned().collect::<Vec<_>>()
+        };
         // The log's detail ends with the state that the message left.
         let left = |s: &TaskState| detail.ends_with(&format!(" {}", state_name(s)));
         if first.parts != msg.parts
-            || msg.task_id.as_ref().is_some_and(|t| *t != task)
+            || msg.task_id.as_ref().map_or(added, |t| *t != task)
             || (msg.context_id.is_some() && msg.context_id != first.context_id)
             || beside(first) != beside(msg)
+            || names(&first.extensions) != names(&msg.extensions)
+            || names(&first.reference_task_ids) != names(&msg.reference_task_ids)
             || !state.is_none_or(left)
             || json!(content.artifacts) != json!(now.artifacts)
         {
@@ -734,10 +742,11 @@ impl Core {
 
         self.store.write(|tx| {
             if let Some(id) = Self::repeated(tx, &call.caller, &msg, None, &[])? {
-                let Ok(t) = self.find(tx, call, &id) else {
-                    return invalid("messageId was already used for another message");
+                // Sent by the caller, and to this mailbox: `find` sees to the second.
+                return match self.find(tx, call, &id) {
+                    Ok(t) if t.sender == call.caller => Self::task(tx, &t, history, true),
+                    _ => invalid("messageId was already used for another message"),
                 };
-                return Self::task(tx, &t, history, true);
             }
             let (mut t, new) = match &msg.task_id {
                 None => (
@@ -1088,10 +1097,23 @@ mod tests {
             json!({ "contextId": "c2" }),
             json!({ "metadata": { "kind": "review" } }),
             json!({ "metadata": { "note": "x" } }),
+            json!({ "extensions": ["https://example.com/x"] }),
+            json!({ "referenceTaskIds": ["t9"] }),
         ] {
             let out = f.post(400, &ann, send, &again(other)).await;
             assert!(out.contains("already used"), "{out}");
         }
+        // To someone else. A success would say that it arrived there.
+        let elsewhere = "/agents/cat/message:send";
+        let out = f.post(400, &ann, elsewhere, &again(json!({}))).await;
+        assert!(out.contains("already used"), "{out}");
+        // First as a part of a task, and then as the start of one.
+        let more = json!({ "taskId": id });
+        f.post(200, &ann, send, &message_with("m2", "x", &more))
+            .await;
+        let new = message_with("m2", "x", &json!({}));
+        let out = f.post(400, &ann, send, &new).await;
+        assert!(out.contains("already used"), "{out}");
 
         let path = format!("/agents/bob/tasks/{id}:respond");
         let asked = answer("TASK_STATE_INPUT_REQUIRED", "b1", "When?");
@@ -1103,6 +1125,12 @@ mod tests {
         let mut more = asked.clone();
         more["artifacts"] = json!([{ "artifactId": "a1", "parts": [{ "text": "x" }] }]);
         f.post(400, &bob, &path, &more).await;
+        // An answer is no message to oneself.
+        for mine in [json!({}), json!({ "taskId": id })] {
+            let mine = message_with("b1", "When?", &mine);
+            let out = f.post(400, &bob, send, &mine).await;
+            assert!(out.contains("already used"), "{out}");
+        }
         // Sent again after the task went on, it is still what was sent first.
         let done = answer("TASK_STATE_COMPLETED", "b2", "Now.");
         f.post(200, &bob, &path, &done).await;

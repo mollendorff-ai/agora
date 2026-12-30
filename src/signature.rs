@@ -758,11 +758,16 @@ pub mod tests {
     /// or `opener` asked before.
     fn word(opener: Option<&str>, header: &str, record: &str, state: &str) -> String {
         let jws = raw(&key(1), header, record);
-        word_of(opener, &jws, state, |_| {})
+        word_of(opener, &jws, state, &|_| {})
     }
 
     /// The same for any JWS, after a change of the task that shows it.
-    fn word_of(opener: Option<&str>, jws: &str, state: &str, change: fn(&mut Value)) -> String {
+    fn word_of(
+        opener: Option<&str>,
+        jws: &str,
+        state: &str,
+        change: &dyn Fn(&mut Value),
+    ) -> String {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("list");
         let entry = Entry::new("ann", &key(1), None, at(1));
@@ -923,8 +928,8 @@ print(base64.urlsafe_b64encode(point + number.to_bytes(32, 'little')).decode().r
     fn what_the_server_says_has_one_form_for_both_programs() {
         let head = header(ALGORITHM, MESSAGE, &key(1));
         let jws = raw(&key(1), &head, &opens().to_string());
-        let word = |jws: &str, change| word_of(None, jws, WORKING, change);
-        assert_eq!(word(&jws, |_| {}), "signed");
+        let word = |jws: &str, change: &dyn Fn(&mut Value)| word_of(None, jws, WORKING, change);
+        assert_eq!(word(&jws, &|_| {}), "signed");
         let changes: [fn(&mut Value); 6] = [
             |t| t["history"][0]["metadata"]["agora.at"] = "2027-01-10T12:00:00.500Z".into(),
             |t| t["history"][0]["metadata"]["agora.at"] = "2027-01-10T12:00:00+00:00".into(),
@@ -934,12 +939,55 @@ print(base64.urlsafe_b64encode(point + number.to_bytes(32, 'little')).decode().r
             |t| t["history"][0]["metadata"]["agora.at"] = Value::Null,
         ];
         for change in changes {
-            assert_eq!(word(&jws, change), "failed");
+            assert_eq!(word(&jws, &change), "failed");
         }
         // Without a conversation there is nothing that a record can name.
         let nowhere = opens().to_string().replace(r#""c1""#, "null");
         let gone = |t: &mut Value| t["history"][0]["contextId"] = Value::Null;
-        assert_eq!(word(&raw(&key(1), &head, &nowhere), gone), "failed");
+        assert_eq!(word(&raw(&key(1), &head, &nowhere), &gone), "failed");
+        // The signer and the server agree on something that is no text.
+        for (field, name) in [("to", "agora.to"), ("kind", "agora.kind")] {
+            for odd in [json!(null), json!(5), json!(["bob"])] {
+                let mut record = opens();
+                match field {
+                    "to" => record["to"] = json!([odd]),
+                    _ => record["place"]["opens"]["kind"] = odd.clone(),
+                }
+                let jws = raw(&key(1), &head, &record.to_string());
+                let same = |t: &mut Value| t["metadata"][name] = odd.clone();
+                assert_eq!(word(&jws, &same), "failed", "{field} {odd}");
+            }
+        }
+        // The same for an id. Our program then reads nothing of what it was given.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("list");
+        let entry = Entry::new("ann", &key(1), None, at(1));
+        std::fs::write(&file, json!({ "agents": { "ann": [entry] } }).to_string()).unwrap();
+        for (message, task) in [
+            (json!("m1"), json!("t1")),
+            (json!(7), json!("t1")),
+            (json!("m1"), json!(7)),
+        ] {
+            let good = message.is_string() && task.is_string();
+            let mut record = opens();
+            record["id"] = message.clone();
+            let shown = json!({
+                "id": task, "contextId": "c1", "status": { "state": WORKING },
+                "metadata": { "agora.from": "ann", "agora.to": "bob", "agora.kind": "message" },
+                "history": [{
+                    "messageId": message, "contextId": "c1", "role": "ROLE_USER",
+                    "parts": [{ "text": "Row?" }],
+                    "metadata": {
+                        "agora.from": "ann", "agora.at": "2027-01-10T12:00:00Z",
+                        EXTENSION: raw(&key(1), &head, &record.to_string()),
+                    },
+                }],
+            });
+            let line = format!("check --key-list {}", file.display());
+            assert_eq!(run(&line, &shown.to_string(), at(10)).is_ok(), good);
+            let word = if good { "signed" } else { "failed" };
+            assert_eq!(theirs(&file, &shown)[0]["signature"], word, "{shown}");
+        }
         // The sums of this one are right, and only its first half is a weak point.
         let (signed, _) = jws.rsplit_once('.').unwrap();
         let weak = std::process::Command::new("python3")
@@ -948,22 +996,25 @@ print(base64.urlsafe_b64encode(point + number.to_bytes(32, 'little')).decode().r
             .unwrap();
         let weak = String::from_utf8(weak.stdout).unwrap();
         assert_eq!(weak.trim().len(), 86);
-        assert_eq!(word(&format!("{signed}.{}", weak.trim()), |_| {}), "failed");
-        // An earlier part that has data, and a text that is nothing.
+        assert_eq!(
+            word(&format!("{signed}.{}", weak.trim()), &|_| {}),
+            "failed"
+        );
+        // An earlier part that has data, and beside it a text that is no text.
         let row = digest(&["ann", "m1", "Row?"].map(digest).concat());
         let mut adds = opens();
         adds["place"] = json!({ "adds": { "task": "t1", "after": [row] } });
         let adds = raw(&key(1), &head, &adds.to_string());
-        let data = |t: &mut Value| {
-            t["history"][0]["parts"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!({ "text": null, "data": 2 }));
-        };
-        assert_eq!(word_of(Some("ann"), &adds, WORKING, data), "signed");
+        for odd in [json!(null), json!(5)] {
+            let data = |t: &mut Value| {
+                let parts = t["history"][0]["parts"].as_array_mut().unwrap();
+                parts.push(json!({ "text": odd, "data": 2 }));
+            };
+            assert_eq!(word_of(Some("ann"), &adds, WORKING, &data), "signed");
+        }
         // Too deep to read, before any signature is checked.
         let deep = raw(&key(1), &"[".repeat(100_000), "");
-        assert_eq!(word(&deep, |_| {}), "failed");
+        assert_eq!(word(&deep, &|_| {}), "failed");
     }
 
     /// If the server says a thing twice, one program could take the first and
