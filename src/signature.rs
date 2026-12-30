@@ -958,6 +958,36 @@ print(base64.urlsafe_b64encode(point + number.to_bytes(32, 'little')).decode().r
                 assert_eq!(word(&jws, &same), "failed", "{field} {odd}");
             }
         }
+        // The same for an id. Our program then reads nothing of what it was given.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("list");
+        let entry = Entry::new("ann", &key(1), None, at(1));
+        std::fs::write(&file, json!({ "agents": { "ann": [entry] } }).to_string()).unwrap();
+        for (message, task) in [
+            (json!("m1"), json!("t1")),
+            (json!(7), json!("t1")),
+            (json!("m1"), json!(7)),
+        ] {
+            let good = message.is_string() && task.is_string();
+            let mut record = opens();
+            record["id"] = message.clone();
+            let shown = json!({
+                "id": task, "contextId": "c1", "status": { "state": WORKING },
+                "metadata": { "agora.from": "ann", "agora.to": "bob", "agora.kind": "message" },
+                "history": [{
+                    "messageId": message, "contextId": "c1", "role": "ROLE_USER",
+                    "parts": [{ "text": "Row?" }],
+                    "metadata": {
+                        "agora.from": "ann", "agora.at": "2027-01-10T12:00:00Z",
+                        EXTENSION: raw(&key(1), &head, &record.to_string()),
+                    },
+                }],
+            });
+            let line = format!("check --key-list {}", file.display());
+            assert_eq!(run(&line, &shown.to_string(), at(10)).is_ok(), good);
+            let word = if good { "signed" } else { "failed" };
+            assert_eq!(theirs(&file, &shown)[0]["signature"], word, "{shown}");
+        }
         // The sums of this one are right, and only its first half is a weak point.
         let (signed, _) = jws.rsplit_once('.').unwrap();
         let weak = std::process::Command::new("python3")

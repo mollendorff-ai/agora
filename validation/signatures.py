@@ -314,8 +314,8 @@ def check(agents, task, message, before, whole, last):
 
     need(record["from"] == sender, "another sender")
     need(record["to"] == [opener if answer else receiver], "another receiver")
-    need(isinstance(record["conversation"], str), "no conversation")
-    need(isinstance(record["to"][0], str), "the receiver is text")
+    named = (record["conversation"], record["id"], *record["to"])
+    need(all(isinstance(name, str) for name in named), "a name that is not text")
     need(record["conversation"] == message.get("contextId"), "another conversation")
     need(record["id"] == message["messageId"], "another message id")
     need(all(map(is_text, message["parts"])), "something that is not text")
@@ -324,6 +324,7 @@ def check(agents, task, message, before, whole, last):
 
     need(isinstance(record["place"], dict) and len(record["place"]) == 1, "not one place")
     [(place, where)] = record["place"].items()
+    need(isinstance(task["id"], str), "a task's id is text")
     if place == "opens":
         fields(where, ("kind",))
         need(isinstance(where["kind"], str), "a kind is text")
