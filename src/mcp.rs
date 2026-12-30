@@ -163,7 +163,8 @@ impl Door {
     }
 
     /// Your mail: `waiting` is new, `taken` is what you took and have not
-    /// answered, and `answers` is what others answered you, newest first. Only
+    /// answered, `canceled` is what its sender took back, and `answers` is what
+    /// others answered you, newest first. Only
     /// the last message of each task is shown, and `more` says that it was cut or
     /// holds more than text: read all of it with `thread`.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
@@ -177,6 +178,7 @@ impl Door {
             "you": self.caller,
             "waiting": show(inbox.waiting),
             "taken": show(inbox.taken),
+            "canceled": show(inbox.canceled),
             "answers": show(inbox.answers),
             "note": NOTE,
         })
@@ -659,6 +661,9 @@ pub mod tests {
         ];
         assert_eq!(texts, want);
         assert_eq!(thread["tasks"][task.as_str().unwrap()], "canceled");
+        let canceled = bob.ok("inbox", json!({})).await["canceled"].clone();
+        assert_eq!(canceled["total"], 1);
+        assert_eq!(canceled["tasks"][0]["task"], *task);
         assert!(thread.get("next").is_none());
     }
 

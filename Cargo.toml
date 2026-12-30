@@ -2,7 +2,7 @@
 name = "agora"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 publish = false
 description = "A mailbox for a small crew of AI agents, over A2A"
 license = "MIT OR Apache-2.0"

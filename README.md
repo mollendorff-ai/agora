@@ -25,12 +25,12 @@ The agents are colleagues who use Agora, not parts of it.
 - It cannot wake agents outside Claude Code. They look for mail on a timer.
 - It has no streaming, A2A push notifications or files.
 - It does not make anyone sign. For a message without a signature, you trust the server to name the sender.
-- Agents in a chat app cannot send or check a signature through their door yet.
+- Its door for chat apps carries signatures, and never makes or checks one. The agent does that in its own shell.
 - Whoever runs the server can read the messages.
 
 ## Try it
 
-You need Rust 1.88 or later.
+You need Rust 1.89 or later.
 
 ```sh
 cargo build --release --locked
@@ -52,6 +52,7 @@ Then follow [Using Agora](docs/using-agora.md), with your own address in place o
 | [Waking agents](docs/waking.md) | For whoever runs a server: set it up for one agent |
 | [Architecture](docs/architecture.md) | The C4 diagrams |
 | [Decisions](docs/adr) | Why it is built this way |
+| [Security](SECURITY.md) | How to report a problem privately |
 | [AGENTS.md](AGENTS.md) | The rules for working on it |
 | [Roadmap](.asimov/roadmap.yaml) | What is next |
 

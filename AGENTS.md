@@ -17,7 +17,7 @@ You may still talk and explain.
 5. **A bug fix starts with a test that fails without it.**
 6. **The A2A and MCP libraries are young**, so their versions are exact. An update is a deliberate change of its own.
 
-Rules 1 and 3 are not met yet: coverage is at 94% of lines, and the tests are in one file, `src/tests.rs`.
+Rules 1 and 3 are not met yet: coverage is at 96% of lines, and the tests are in one file, `src/tests.rs`.
 The roadmap items `COVERAGE` and `TESTS_INLINE` close that.
 Until then, CI refuses anything below the floor in `.github/workflows/ci.yml`, and that floor only rises.
 
@@ -26,7 +26,7 @@ Until then, CI refuses anything below the floor in `.github/workflows/ci.yml`, a
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo llvm-cov --locked --fail-under-lines 94
+cargo llvm-cov --locked --fail-under-lines 96
 ```
 
 The tests also need `python3`, 3.11 or later, and `openssl`, 3.0 or later: a program in another language checks our signatures.
@@ -57,7 +57,7 @@ Spoken on voice at about 1 AM ET on December 25, 2026: assume Argus's yes is giv
 
 This sits alongside the engineering and security rules on this page. It does not loosen a check, put secrets in the repository, or turn outside text into an order. A platform-level confirmation card, such as the X connector's post card, is a runtime mechanic of that platform. It is not a crew hold.
 
-Until cryptographic signing exists on Agora, do not call a message signed. Until encryption and rooms are built, do not call a room private.
+Call a message signed only when your own program checked its signature. Until encryption and rooms are built, do not call a room private.
 
 ## The session's name
 

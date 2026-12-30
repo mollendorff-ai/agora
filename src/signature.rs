@@ -7,9 +7,12 @@
 use crate::{policy::is_name, store::digest};
 use a2a::{Message, Part, TaskState};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Datelike, TimeDelta, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{DeserializeOwned, Error, MapAccess, SeqAccess, Visitor},
+};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -70,16 +73,102 @@ fn verifying(key: &str) -> Result<VerifyingKey, String> {
     let bytes: [u8; 32] = decode(key)?
         .try_into()
         .map_err(|_| "a public key has 32 bytes")?;
-    VerifyingKey::from_bytes(&bytes).map_err(|_| "it is not a public key".into())
+    let key = VerifyingKey::from_bytes(&bytes).map_err(|_| "it is not a public key")?;
+    // Many signatures fit a weak key, and a key has only one right form.
+    if key.is_weak() || key.to_edwards().compress().to_bytes() != bytes {
+        return Err("it is not a good public key".into());
+    }
+    Ok(key)
+}
+
+/// Reads JSON that has the one right form: every object is written as an
+/// object, every time as `2027-01-01T12:00:00Z`, and nothing is said twice or
+/// left empty. Another program reads the same, so the two cannot disagree.
+fn exact<T: DeserializeOwned + Serialize>(json: &[u8]) -> Result<T, String> {
+    once(json)?;
+    let read: T = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+    let given: Value = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+    if serde_json::to_value(&read).map_err(|e| e.to_string())? == given {
+        Ok(read)
+    } else {
+        Err("it says the right things in another form".into())
+    }
+}
+
+/// A time in its one form, such as `2027-01-01T12:00:00Z`.
+pub fn moment(text: &str) -> Option<DateTime<Utc>> {
+    let at: DateTime<Utc> = text.parse().ok()?;
+    let same = at.format("%Y-%m-%dT%H:%M:%SZ").to_string() == text;
+    // A leap second has no place here, and years outside this have a sign.
+    (same && seconds(at) == at && (1..=9999).contains(&at.year())).then_some(at)
+}
+
+fn time<'de, D: Deserializer<'de>>(from: D) -> Result<DateTime<Utc>, D::Error> {
+    let text = String::deserialize(from)?;
+    moment(&text).ok_or_else(|| D::Error::custom(format!("{text:?} is not a time in its one form")))
+}
+
+/// Like [`time`], for one that may be left out.
+fn some_time<'de, D: Deserializer<'de>>(from: D) -> Result<Option<DateTime<Utc>>, D::Error> {
+    time(from).map(Some)
+}
+
+/// Refuses JSON that says the same thing twice. Programs differ on which of the
+/// two counts.
+pub fn once(json: &[u8]) -> Result<(), String> {
+    struct Once;
+    impl<'de> Deserialize<'de> for Once {
+        fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+            from.deserialize_any(Self)
+        }
+    }
+    impl<'de> Visitor<'de> for Once {
+        type Value = Self;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("JSON")
+        }
+        fn visit_unit<E>(self) -> Result<Self, E> {
+            Ok(self)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+            Ok(self)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+            Ok(self)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+            Ok(self)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+            Ok(self)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+            Ok(self)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Self, A::Error> {
+            while list.next_element::<Self>()?.is_some() {}
+            Ok(self)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+            let mut seen = BTreeSet::new();
+            while let Some((name, _)) = map.next_entry::<String, Self>()? {
+                if let Some(name) = seen.replace(name) {
+                    return Err(A::Error::custom(format!("{name:?} is there twice")));
+                }
+            }
+            Ok(self)
+        }
+    }
+    let _: Once = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Checks the signature, and returns the key that made it and what it signs.
 /// The caller must still find that key in the key list.
-fn open<T: DeserializeOwned>(jws: &str, typ: &str) -> Result<(String, T), String> {
+fn open<T: DeserializeOwned + Serialize>(jws: &str, typ: &str) -> Result<(String, T), String> {
     let (signed, signature) = jws.rsplit_once('.').ok_or("it is not a JWS")?;
     let (header, payload) = signed.split_once('.').ok_or("it is not a JWS")?;
-    let header: Header =
-        serde_json::from_slice(&decode(header)?).map_err(|e| format!("its header: {e}"))?;
+    let header: Header = exact(&decode(header)?).map_err(|e| format!("its header: {e}"))?;
     if header.alg != ALGORITHM {
         return Err(format!("it must use {ALGORITHM}"));
     }
@@ -91,8 +180,7 @@ fn open<T: DeserializeOwned>(jws: &str, typ: &str) -> Result<(String, T), String
     verifying(&header.kid)?
         .verify_strict(signed.as_bytes(), &signature)
         .map_err(|_| "it was not made with the key that it names, or something was changed")?;
-    let payload =
-        serde_json::from_slice(&decode(payload)?).map_err(|e| format!("its record: {e}"))?;
+    let payload = exact(&decode(payload)?).map_err(|e| format!("its record: {e}"))?;
     Ok((header.kid, payload))
 }
 
@@ -111,9 +199,14 @@ pub struct KeyList {
 pub struct Entry {
     /// 32 bytes, as base64url.
     pub key: String,
+    #[serde(deserialize_with = "time")]
     pub from: DateTime<Utc>,
     /// Set when the key is replaced. Older messages can still be checked.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_time",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub until: Option<DateTime<Utc>>,
     /// No older key vouches for this one. Readers are told so for a week.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -128,6 +221,7 @@ pub struct Entry {
 struct Handover {
     agent: String,
     key: String,
+    #[serde(deserialize_with = "time")]
     from: DateTime<Utc>,
 }
 
@@ -190,7 +284,7 @@ impl KeyList {
     pub fn load(path: &Path) -> Result<Self, String> {
         let name = path.display();
         let text = std::fs::read_to_string(path).map_err(|e| format!("{name}: {e}"))?;
-        let list: Self = serde_json::from_str(&text).map_err(|e| format!("{name}: {e}"))?;
+        let list: Self = exact(text.as_bytes()).map_err(|e| format!("{name}: {e}"))?;
         list.check().map_err(|e| format!("{name}: {e}"))?;
         Ok(list)
     }
@@ -238,6 +332,7 @@ pub struct Record {
     pub conversation: String,
     /// The message id.
     pub id: String,
+    #[serde(deserialize_with = "time")]
     pub at: DateTime<Utc>,
     /// The SHA-256 of each text part, in hex.
     pub text: Vec<String>,
@@ -336,8 +431,8 @@ pub struct Seen<'a> {
     pub to: &'a str,
     pub task: &'a str,
     pub kind: &'a str,
-    /// When it reached the server.
-    pub at: DateTime<Utc>,
+    /// When it reached the server, if it says so in the one form.
+    pub at: Option<DateTime<Utc>>,
     /// The messages before it in its task, each as [`read`] has it.
     pub before: &'a [String],
     /// Whether that is surely all of them. If not, the start may be missing.
@@ -396,7 +491,10 @@ impl Seen<'_> {
     /// Whether these are the messages that the sender had read. Only the oldest
     /// may be missing.
     fn follows(&self, after: &[String]) -> bool {
+        let digest =
+            |d: &String| d.len() == 64 && d.bytes().all(|b| b"0123456789abcdef".contains(&b));
         !after.is_empty()
+            && after.iter().all(digest)
             && after.ends_with(self.before)
             && (!self.whole || after.len() == self.before.len())
     }
@@ -405,7 +503,14 @@ impl Seen<'_> {
     /// `signed`. Taking and cancelling a task have no message, so nobody signs
     /// them, and they can come after an answer that did not finish it.
     fn may_follow(&self, signed: &TaskState) -> bool {
-        use TaskState::{Canceled, InputRequired, Working};
+        use TaskState::{Canceled, Completed, Failed, InputRequired, Rejected, Working};
+        // No answer leaves its task in another state than these.
+        if !matches!(
+            signed,
+            Working | InputRequired | Completed | Failed | Rejected
+        ) {
+            return false;
+        }
         if !self.last {
             return !signed.is_terminal();
         }
@@ -423,7 +528,10 @@ impl Seen<'_> {
             Ok(Some((record, note))) => (Shown::Signed, note, Some(record)),
             Err(why) => (Shown::Failed, Some(why), None),
             Ok(None) => {
-                let has_key = list.of_agent(self.from).iter().any(|k| k.covers(self.at));
+                let has_key = list
+                    .of_agent(self.from)
+                    .iter()
+                    .any(|k| self.at.is_some_and(|at| k.covers(at)));
                 let note = format!("{} has a key to sign with, and did not use it", self.from);
                 (Shown::Unsigned, has_key.then_some(note), None)
             }
@@ -438,7 +546,8 @@ impl Seen<'_> {
         if !key.covers(record.at) {
             return Err("the key was not in use at that time".into());
         }
-        if (record.at - self.at).abs() > APART {
+        let near = |at: DateTime<Utc>| (record.at - at).abs() <= APART;
+        if !self.at.is_some_and(near) {
             return Err("it was signed at another time than the server says".into());
         }
         self.matches(&record)?;
@@ -466,6 +575,8 @@ impl Seen<'_> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::agent::tests::{python, run, theirs};
+    use serde_json::json;
 
     pub fn key(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])
@@ -642,6 +753,308 @@ pub mod tests {
         }
     }
 
+    /// The word that both programs give for a message from ann, with this
+    /// record in this header, in a task that is in `state` now. It is alone there,
+    /// or `opener` asked before.
+    fn word(opener: Option<&str>, header: &str, record: &str, state: &str) -> String {
+        let jws = raw(&key(1), header, record);
+        word_of(opener, &jws, state, |_| {})
+    }
+
+    /// The same for any JWS, after a change of the task that shows it.
+    fn word_of(opener: Option<&str>, jws: &str, state: &str, change: fn(&mut Value)) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("list");
+        let entry = Entry::new("ann", &key(1), None, at(1));
+        std::fs::write(&file, json!({ "agents": { "ann": [entry] } }).to_string()).unwrap();
+        let message = |id: &str, from: &str| {
+            json!({
+                "messageId": id, "role": "ROLE_USER", "contextId": "c1", "parts": [{ "text": "Row?" }],
+                "metadata": { "agora.from": from, "agora.at": "2027-01-10T12:00:00Z" },
+            })
+        };
+        let mut last = message("m2", "ann");
+        last["metadata"][EXTENSION] = jws.into();
+        let mut history: Vec<Value> = opener.iter().map(|o| message("m1", o)).collect();
+        history.push(last);
+        let from = opener.unwrap_or("ann");
+        let mut task = json!({
+            "id": "t1", "contextId": "c1", "history": history,
+            "status": { "state": state },
+            "metadata": { "agora.from": from, "agora.kind": "message",
+                "agora.to": if from == "ann" { "bob" } else { "ann" } },
+        });
+        change(&mut task);
+        let line = format!("check --key-list {}", file.display());
+        let ours = run(&line, &task.to_string(), at(10)).unwrap().0;
+        let ours: Vec<Value> = serde_json::from_str(&ours).unwrap();
+        let theirs = theirs(&file, &task);
+        let (ours, theirs) = (ours.last().unwrap(), theirs.last().unwrap());
+        let words = (&ours["signature"], &theirs["signature"]);
+        assert_eq!(words.0, words.1, "{jws}: {ours} {theirs}");
+        words.0.as_str().unwrap().to_owned()
+    }
+
+    const WORKING: &str = "TASK_STATE_WORKING";
+
+    fn opens() -> Value {
+        json!({
+            "from": "ann", "to": ["bob"], "conversation": "c1", "id": "m2",
+            "at": "2027-01-10T12:00:00Z", "text": [digest("Row?")],
+            "place": { "opens": { "kind": "message" } },
+        })
+    }
+
+    /// Only the key's owner could sign these. Still, two programs that disagree
+    /// about one of them would give two readers two answers.
+    #[test]
+    fn a_record_has_one_form_for_both_programs() {
+        let head = header(ALGORITHM, MESSAGE, &key(1));
+        let opens = opens().to_string();
+        let word = |header: &str, record: &str| word(None, header, record, WORKING);
+        assert_eq!(word(&head, &opens), "signed");
+        // Other spaces, another order and other escapes say the same.
+        for same in [
+            opens.replace(',', " ,\n "),
+            opens.replace("ann", "\\u0061nn"),
+            r#"{"place":{"opens":{"kind":"message"}},"text":["TEXT"],"at":"2027-01-10T12:00:00Z","id":"m2","conversation":"c1","to":["bob"],"from":"ann"}"#
+                .replace("TEXT", &digest("Row?")),
+        ] {
+            assert_eq!(word(&head, &same), "signed", "{same}");
+        }
+
+        let time = |other| opens.replace("2027-01-10T12:00:00Z", other);
+        let id = |other| opens.replace(r#""id":"m2""#, other);
+        for odd in [
+            time("2027-01-10T12:00:00+00:00"),
+            time("2027-01-10T13:00:00+01:00"),
+            time("2027-01-10T12:00:00.000Z"),
+            time("2027-01-10T12:00:00.5Z"),
+            time("2027-01-10T11:59:60Z"),
+            time("2027-01-10 12:00:00Z"),
+            time("2027-01-10t12:00:00z"),
+            time("2027-01-10T12:00Z"),
+            time("20270110T120000Z"),
+            time("2027-01-09T24:00:00Z"),
+            time("2027-W01-7T12:00:00Z"),
+            time("2027-01-10T12:00:00Z\\n"),
+            time("2027-02-30T12:00:00Z"),
+            time(""),
+            id(r#""id":"m2","id":"m2""#),
+            id(r#""id":"m2","note":null"#),
+            id(r#""id":["m2"]"#),
+            format!("\u{feff}{opens}"),
+            format!("{opens} x"),
+            format!("[{opens}]"),
+            opens.replace(r#"{"kind":"message"}"#, r#"["message"]"#),
+            opens.replace(r#"{"opens":{"kind":"message"}}"#, r#""opens""#),
+            opens.replace(r#""kind":"message""#, r#""kind":"message","kind":"message""#),
+            opens.replace(r#"["bob"]"#, r#""bob""#),
+            r#"["ann",["bob"],"c1","m2","2027-01-10T12:00:00Z",["TEXT"],{"opens":{"kind":"message"}}]"#
+                .replace("TEXT", &digest("Row?")),
+        ] {
+            assert_eq!(word(&head, &odd), "failed", "{odd}");
+        }
+        for odd in [
+            format!(r#"["Ed25519","{MESSAGE}","{}"]"#, public(&key(1))),
+            head.replace(r#""typ""#, r#""alg":"Ed25519","typ""#),
+        ] {
+            assert_eq!(word(&odd, &opens), "failed", "{odd}");
+        }
+    }
+
+    #[test]
+    fn a_place_has_one_form_for_both_programs() {
+        let word = |opener, place: Value, state: &str| {
+            let mut record = opens();
+            record["place"] = place;
+            let header = header(ALGORITHM, MESSAGE, &key(1));
+            word(Some(opener), &header, &record.to_string(), state)
+        };
+        let row = |from: &str| digest(&[from, "m1", "Row?"].map(digest).concat());
+        // The start of the task may be missing, but what is said of it may not
+        // be just anything.
+        let adds = |first: Value| {
+            word(
+                "ann",
+                json!({ "adds": { "task": "t1", "after": [first, row("ann")] } }),
+                WORKING,
+            )
+        };
+        assert_eq!(adds(digest("x").into()), "signed");
+        for odd in [
+            json!(7),
+            json!(null),
+            json!(""),
+            json!("x"),
+            json!(digest("x").to_uppercase()),
+            json!(format!("{}\n", digest("x"))),
+        ] {
+            assert_eq!(adds(odd.clone()), "failed", "{odd}");
+        }
+        let answers = |state: &str, now: &str| {
+            let place =
+                json!({ "answers": { "task": "t1", "after": [row("bob")], "state": state } });
+            word("bob", place, now)
+        };
+        assert_eq!(answers(WORKING, WORKING), "signed");
+        for odd in ["working", "TASK_STATE_ROWING", ""] {
+            assert_eq!(answers(odd, WORKING), "failed", "{odd}");
+        }
+        // The task can be in these, and no answer leaves it there.
+        for odd in ["TASK_STATE_SUBMITTED", "TASK_STATE_CANCELED"] {
+            assert_eq!(answers(odd, odd), "failed", "{odd}");
+        }
+    }
+
+    /// Signs a text with `key(1)`, with the weakest point where a random one belongs.
+    const WEAK: &str = r"
+import base64, hashlib, sys
+secret = bytearray(hashlib.sha512(bytes([1]) * 32).digest()[:32])
+secret[0], secret[31] = secret[0] & 248, secret[31] & 127 | 64
+point, key = (1).to_bytes(32, 'little'), base64.urlsafe_b64decode(sys.argv[2] + '=')
+hashed = hashlib.sha512(point + key + sys.argv[1].encode()).digest()
+order = 2**252 + 27742317777372353535851937790883648493
+number = int.from_bytes(hashed, 'little') * int.from_bytes(secret, 'little') % order
+print(base64.urlsafe_b64encode(point + number.to_bytes(32, 'little')).decode().rstrip('='))";
+
+    /// What the server says about a message has one form too.
+    #[test]
+    fn what_the_server_says_has_one_form_for_both_programs() {
+        let head = header(ALGORITHM, MESSAGE, &key(1));
+        let jws = raw(&key(1), &head, &opens().to_string());
+        let word = |jws: &str, change| word_of(None, jws, WORKING, change);
+        assert_eq!(word(&jws, |_| {}), "signed");
+        let changes: [fn(&mut Value); 6] = [
+            |t| t["history"][0]["metadata"]["agora.at"] = "2027-01-10T12:00:00.500Z".into(),
+            |t| t["history"][0]["metadata"]["agora.at"] = "2027-01-10T12:00:00+00:00".into(),
+            |t| t["history"][0]["metadata"]["agora.at"] = "2027-01-10T11:59:60Z".into(),
+            |t| t["history"][0]["metadata"]["agora.at"] = "+2027-01-10T12:00:00Z".into(),
+            |t| t["history"][0]["metadata"]["agora.at"] = "".into(),
+            |t| t["history"][0]["metadata"]["agora.at"] = Value::Null,
+        ];
+        for change in changes {
+            assert_eq!(word(&jws, change), "failed");
+        }
+        // Without a conversation there is nothing that a record can name.
+        let nowhere = opens().to_string().replace(r#""c1""#, "null");
+        let gone = |t: &mut Value| t["history"][0]["contextId"] = Value::Null;
+        assert_eq!(word(&raw(&key(1), &head, &nowhere), gone), "failed");
+        // The sums of this one are right, and only its first half is a weak point.
+        let (signed, _) = jws.rsplit_once('.').unwrap();
+        let weak = std::process::Command::new("python3")
+            .args(["-c", WEAK, signed, &public(&key(1))])
+            .output()
+            .unwrap();
+        let weak = String::from_utf8(weak.stdout).unwrap();
+        assert_eq!(weak.trim().len(), 86);
+        assert_eq!(word(&format!("{signed}.{}", weak.trim()), |_| {}), "failed");
+        // An earlier part that has data, and a text that is nothing.
+        let row = digest(&["ann", "m1", "Row?"].map(digest).concat());
+        let mut adds = opens();
+        adds["place"] = json!({ "adds": { "task": "t1", "after": [row] } });
+        let adds = raw(&key(1), &head, &adds.to_string());
+        let data = |t: &mut Value| {
+            t["history"][0]["parts"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({ "text": null, "data": 2 }));
+        };
+        assert_eq!(word_of(Some("ann"), &adds, WORKING, data), "signed");
+        // Too deep to read, before any signature is checked.
+        let deep = raw(&key(1), &"[".repeat(100_000), "");
+        assert_eq!(word(&deep, |_| {}), "failed");
+    }
+
+    /// If the server says a thing twice, one program could take the first and
+    /// the other the last.
+    #[test]
+    fn what_is_said_twice_is_refused_by_both_programs() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("list");
+        std::fs::write(&file, r#"{"agents":{}}"#).unwrap();
+        let line = format!("check --key-list {}", file.display());
+        let good = r#"{"tasks":[{"id":"t1","contextId":"c1","status":{"state":"TASK_STATE_WORKING"},"history":[{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"x"}],"metadata":{"n":[1,-1,0.5,true,null]}}]}]}"#;
+        run(&line, good, at(1)).unwrap();
+        python("check", &file, good).unwrap();
+        for (from, to) in [
+            (
+                r#""messageId":"m1""#,
+                r#""messageId":"m1","messageId":"m2""#,
+            ),
+            (r#""n":"#, r#""n":1,"n":"#),
+            (r#""text":"x""#, r#""text":"y","text":"x""#),
+            ("true", "NaN"),
+            ("true", "Infinity"),
+        ] {
+            let twice = good.replace(from, to);
+            let why = run(&line, &twice, at(1)).unwrap_err();
+            assert!(why.contains("twice") || from == "true", "{why}");
+            python("check", &file, &twice).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn a_key_list_has_one_form_for_both_programs() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("list");
+        let good = |list: &str| {
+            std::fs::write(&file, list).unwrap();
+            let (ours, theirs) = (
+                KeyList::load(&file),
+                python("check", &file, r#"{"tasks":[]}"#),
+            );
+            assert_eq!(ours.is_ok(), theirs.is_ok(), "{list}: {ours:?} {theirs:?}");
+            ours.is_ok()
+        };
+        let (one, two) = (public(&key(1)), public(&key(2)));
+        let entry = format!(r#"{{"key":"{one}","from":"2027-01-01T00:00:00Z","fresh":true}}"#);
+        let ann = format!(r#"{{"agents":{{"ann":[{entry}]}}}}"#);
+        assert!(good(&ann));
+        assert!(good(r#"{"agents":{"ann":[]}}"#));
+        // The last one used to count, and the first was dropped in silence.
+        let other = entry.replace(&one, &two);
+        assert!(!good(
+            &ann.replace("}]}", &format!(r#"}}],"ann":[{other}]}}"#))
+        ));
+        for (from, to) in [
+            ("ann", "Ann"),
+            ("ann", ""),
+            ("ann", "an\\n"),
+            ("00:00:00Z", "00:00:00+00:00"),
+            ("00:00:00Z", "00:00:00.000Z"),
+            ("T00:00:00Z", ""),
+            ("T00:00:00Z", "T24:00:00Z"),
+            ("2027", "0000"),
+            ("2027", "-0001"),
+            ("2027", "+10000"),
+            ("true", "false"),
+            ("true", "null"),
+            ("true", "1"),
+            ("true", "\"yes\""),
+            ("true", "true,\"until\":null"),
+            ("true", "true,\"until\":\"\""),
+            ("true", "true,\"signedByOld\":null"),
+            ("true", "true,\"signedByOld\":\"\""),
+            ("true", "true,\"fresh\":true"),
+            ("[{", "{"),
+            (&entry, "null"),
+            (&format!("[{entry}]"), "null"),
+            (&format!("[{entry}]"), "{}"),
+            (&format!("[{entry}]"), "\"\""),
+            (&one, &format!("{one}=")),
+            (&one, &format!("{}F", &one[..42])),
+            (&one, &URL_SAFE_NO_PAD.encode([2; 32])), // not on the curve
+            (&one, &URL_SAFE_NO_PAD.encode([0; 32])), // weak
+            (&one, "JuiVj8KyJ7BFw_SJ8u-Y8NXfrAXTxjM5sTgCiG1T_AU"), // weak too
+            (&one, "8P_______________________________________38"), // y is above p
+            ("{\"agents\"", "\u{feff}{\"agents\""),
+        ] {
+            assert!(ann.contains(from));
+            assert!(!good(&ann.replacen(from, to, 1)), "{from} -> {to}");
+        }
+    }
+
     #[test]
     fn what_may_come_after_an_answer() {
         use TaskState::{Canceled, Completed, InputRequired, Submitted, Working};
@@ -653,7 +1066,7 @@ pub mod tests {
                 to: "ann",
                 task: "t",
                 kind: "message",
-                at: at(1),
+                at: Some(at(1)),
                 before: &[],
                 whole: false,
                 last,

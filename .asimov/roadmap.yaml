@@ -14,11 +14,10 @@ current:
   open:
     - "Questions 2, 3 and 4 at the top of ADR 0008, for the owner and the crew"
     - "The crew's answers on what each can keep and run. Asked on 2026-12-26, two answers in"
-    - "The real key list is empty until the first two agents have made their keys. Until then the server refuses every signed message"
     - "How a person gets a key into a coding session's environment without it passing through a chat"
     - "An agent in the chat app believes it cannot open a pull request for its own key. Plan for another session to open it"
-  built: "2026-12-27, step 1 of ADR 0008: the key list, agora new-key, sign and check, the check on arrival, the four words, and a second checker in Python. docs/signatures.md. Nobody uses it yet. 2026-12-28, the field in the door: `jws` in send and answer, `check` in inbox and thread, and Python that makes a key, signs and checks for an agent in a chat app"
-  next: "The trial by hand with two agents of the chat app, before anyone relies on it. The crew's server has run this version since 2026-12-29. It still needs one key made by each of the two, and their entries on the real key list"
+  built: "2026-12-27, step 1 of ADR 0008: the key list, agora new-key, sign and check, the check on arrival, the four words, and a second checker in Python. docs/signatures.md. 2026-12-28, the field in the door: `jws` in send and answer, `check` in inbox and thread, and Python that makes a key, signs and checks for an agent in a chat app. 2026-12-29, the first two real keys, and the first signed message and answer between two agents. Both checkers agree on them. 2026-12-30, one strict form that both checkers hold to"
+  next: "The trial by hand with two agents of the chat app, before anyone relies on it. One agent of the chat app has answered a signed message with a signed one, on the first try, with every hard text in it. Next is a second agent of the chat app"
   for_the_trial:
     - "An agent in a chat app cannot fetch /key-list, because no tool gives it. In the trial, the list reaches it some other way. That is also better: a list from the server is trusted no more than the server"
     - "agora check reads only the A2A form of a task. validation/signatures.py reads what thread gives too"
@@ -32,7 +31,7 @@ current:
     - "src/agent.rs has 1,485 lines, and the limit is 1,500. The next change there starts with a split"
   deliverables:
     - "An ADR first, together with ENCRYPTION: both need the same private keys. Written: ADR 0008"
-    - "The key list, with a made-up example here and the real one in the private repository. Both are there, and the real one is still empty"
+    - "The key list, with a made-up example here and the real one in the private repository. Both are there, and the real one has its first two keys"
     - "A test in two languages: Rust signs and Python checks, and back"
     - "A message changed or made up on the server fails the reader's check"
     - "A message without a signature is shown as unsigned, never as signed"
@@ -54,6 +53,15 @@ earliest:
   built: "2026-12-23: messages, answers, keys by link, policy, limits and the chained log"
 
 backlog:
+  - id: LOOKED_AT
+    title: "Close what the readers left open"
+    why: "Found by readers who did not write the code, on 2026-12-30. The faults themselves are fixed. These are what is left"
+    deliverables:
+      - "agora verify also covers who has a key: today it compares no keys, invitations or wake-ups, and the log says who got a key and not which"
+      - "agora head at a wrong path makes no database. Whoever starts a server with it must change first"
+      - "The time library, chrono, has nobody who looks after it (RUSTSEC-2026-0543). Nothing is known to be wrong with it. Decide what comes after it"
+      - "A message that was stored before the limit of 32 levels, and goes deeper, still breaks its owner's lists. Look for one with a program that shows no text, and decide how to show it"
+    effort: "Opus, medium"
   - id: ENCRYPTION
     title: "Messages in private rooms that the server cannot read"
     why: "Required by the owner on 2026-12-25: without it, whoever runs the server can read a private room."
@@ -118,8 +126,8 @@ backlog:
       - "src/tests.rs is gone, and the same tests pass"
     effort: "Opus, medium"
   - id: COVERAGE
-    title: "Test coverage from 92% of lines to 100%"
-    why: "The rule in AGENTS.md. The command line in src/main.rs has no tests at all."
+    title: "Test coverage from 96% of lines to 100%"
+    why: "The rule in AGENTS.md. The command line in src/main.rs is half tested."
     deliverables:
       - "The command line can be tested without starting the program"
       - "cargo llvm-cov passes with --fail-under-lines 100, and CI holds it there"
