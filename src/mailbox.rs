@@ -529,7 +529,32 @@ impl Core {
         Ok(Some(task))
     }
 
-    fn check_limits(&self, tx: &Transaction, author: &str, conversation: &str) -> Outcome<()> {
+    /// Only its members add to a conversation. A member can bring someone in,
+    /// by writing to them there.
+    fn check_member(tx: &Transaction, author: &str, conversation: &str) -> Outcome<()> {
+        let outside: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM tasks WHERE context = ?2)
+                AND NOT EXISTS (SELECT 1 FROM tasks WHERE context = ?2 AND ?1 IN (sender, receiver))",
+            [author, conversation],
+            |r| r.get(0),
+        )?;
+        if outside {
+            return forbidden(
+                "you are not in this conversation. Open a new one, or let a member write to you there",
+            );
+        }
+        Ok(())
+    }
+
+    /// `ends` is for a message that finishes its task. A full conversation
+    /// does not stop that, or its tasks would wait forever.
+    fn check_limits(
+        &self,
+        tx: &Transaction,
+        author: &str,
+        conversation: &str,
+        ends: bool,
+    ) -> Outcome<()> {
         let limits = &self.policy.limits;
         let day: i64 = tx.query_row(
             "SELECT count(*) FROM entries JOIN log USING (seq) WHERE author = ? AND at > ?",
@@ -547,7 +572,7 @@ impl Core {
             [conversation],
             |r| r.get(0),
         )?;
-        if here >= limits.messages_per_context {
+        if here >= limits.messages_per_context && !ends {
             return Err(A2AError::invalid_request(format!(
                 "conversation limit reached: {here} messages in this context"
             ))
@@ -699,7 +724,8 @@ impl Core {
                     call.caller, t.kind, t.receiver
                 ));
             }
-            self.check_limits(tx, &call.caller, &t.context)?;
+            Self::check_member(tx, &call.caller, &t.context)?;
+            self.check_limits(tx, &call.caller, &t.context, false)?;
             if new {
                 tx.execute(
                     "INSERT INTO tasks VALUES (?,?,?,?,?,'',0)",
@@ -793,7 +819,7 @@ impl Core {
             }
             t.state = req.state;
             if let Some(msg) = &message {
-                self.check_limits(tx, &call.caller, &t.context)?;
+                self.check_limits(tx, &call.caller, &t.context, t.state.is_terminal())?;
                 self.check_signature(tx, &t, msg)?;
             }
             let content = message.map(|message| Content { message, artifacts });
@@ -915,5 +941,65 @@ impl RequestHandler for Mailbox {
         _: GetExtendedAgentCardRequest,
     ) -> Result<AgentCard, A2AError> {
         Err(A2AError::extended_card_not_configured())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        policy::Rule,
+        tests::{message, message_with, start, test_policy},
+    };
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn only_its_members_add_to_a_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut policy = test_policy();
+        policy.rules.push(Rule {
+            from: vec!["*".into()],
+            to: vec!["*".into()],
+            kinds: vec!["*".into()],
+        });
+        let f = start(&dir.path().join("agora.db"), policy).await;
+        let (ann, bob, cat) = (f.key("ann"), f.key("bob"), f.key("cat"));
+        let to = |name: &str| format!("/agents/{name}/message:send");
+        let here = |id: &str| message_with(id, "x", &json!({ "contextId": "c1" }));
+
+        let first = f.post(200, &ann, &to("bob"), &here("m1")).await;
+        for name in ["ann", "bob"] {
+            let out = f.post(403, &cat, &to(name), &here("m1")).await;
+            assert!(out.contains("not in this conversation"), "{out}");
+        }
+        assert!(
+            !f.get(200, &ann, "/tasks?contextId=c1")
+                .await
+                .contains("cat")
+        );
+        f.post(200, &bob, &to("ann"), &here("m2")).await;
+        f.post(200, &cat, &to("ann"), &message("m2", "Elsewhere"))
+            .await;
+        // A member can bring someone in.
+        f.post(200, &bob, &to("cat"), &here("m3")).await;
+        f.post(200, &cat, &to("ann"), &here("m4")).await;
+
+        // It is full now. What waits there can still be ended, and only that.
+        for i in 5..11 {
+            f.post(200, &ann, &to("bob"), &here(&format!("m{i}"))).await;
+        }
+        f.post(400, &ann, &to("bob"), &here("m11")).await;
+        let first: serde_json::Value = serde_json::from_str(&first).unwrap();
+        let path = format!(
+            "/agents/bob/tasks/{}:respond",
+            first["task"]["id"].as_str().unwrap()
+        );
+        let answer = |state: &str| json!({ "state": state, "message": { "messageId": "b1", "parts": [{ "text": "x" }] } });
+        for state in ["TASK_STATE_WORKING", "TASK_STATE_INPUT_REQUIRED"] {
+            let out = f.post(400, &bob, &path, &answer(state)).await;
+            assert!(out.contains("conversation limit"), "{out}");
+        }
+        f.post(200, &bob, &path, &answer("TASK_STATE_REJECTED"))
+            .await;
+        f.core.store.verify().unwrap();
     }
 }
