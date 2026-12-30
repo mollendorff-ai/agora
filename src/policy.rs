@@ -88,6 +88,10 @@ impl Policy {
             if let Some(name) = names.find(|n| *n != "*" && !self.is_agent(n)) {
                 return Err(format!("policy: unknown agent {name:?}"));
             }
+            // No message can have such a kind, so the rule would allow nothing.
+            if let Some(kind) = rule.kinds.iter().find(|k| *k != "*" && !is_name(k)) {
+                return Err(format!("policy: bad kind {kind:?}"));
+            }
         }
         if let Some(name) = self
             .observers
@@ -133,5 +137,25 @@ impl Policy {
                 .rules
                 .iter()
                 .any(|r| has(&r.from, from) && has(&r.to, to) && has(&r.kinds, kind))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::test_policy;
+
+    #[test]
+    fn a_kind_that_no_message_can_have_is_refused() {
+        let mut policy = test_policy();
+        for (kind, good) in [
+            ("review", true),
+            ("*", true),
+            ("Review", false),
+            ("", false),
+        ] {
+            policy.rules[0].kinds = vec![kind.into()];
+            assert_eq!(policy.check().is_ok(), good, "{kind:?}");
+        }
+        assert_eq!(policy.check(), Err("policy: bad kind \"\"".into()));
     }
 }

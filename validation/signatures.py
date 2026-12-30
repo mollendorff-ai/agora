@@ -85,6 +85,34 @@ def openssl(*args):
     return subprocess.run(["openssl", *map(str, args)], capture_output=True, check=False)
 
 
+def good_point(data):
+    """A point on the curve (RFC 8032) in its one form, and not a weak one, which many signatures fit."""
+    p = 2**255 - 19
+    need(len(data) == 32, "a public key has 32 bytes")
+    y = int.from_bytes(data, "little") % 2**255  # the last bit is the sign of x
+    d = -121665 * pow(121666, -1, p)
+    xx = (y * y - 1) * pow(d * y * y + 1, -1, p) % p
+    need(y < p and pow(xx, (p - 1) // 2, p) in (0, 1), "not a public key")
+    need(xx * y % p and (xx + y * y) % p, "a weak key")
+
+
+def never(name):
+    raise Wrong(f"{name} is not JSON")
+
+
+def parse(text):
+    """JSON with no field there twice, and no NaN or Infinity, which JSON has not."""
+    try:
+        return json.loads(text, object_pairs_hook=once, parse_constant=never)
+    except RecursionError as error:
+        raise Wrong("too deep to read") from error
+
+
+def read(text):
+    """JSON in UTF-8, from base64url."""
+    return parse(decode(text).decode())
+
+
 def once(pairs):
     """Refuses JSON that says the same thing twice."""
     need(len({k for k, _ in pairs}) == len(pairs), "a field is there twice")
@@ -98,13 +126,12 @@ def fields(value, required, optional=()):
 
 
 def time(text):
-    need(isinstance(text, str), "not a time")
+    form = r"\d{4}-\d\d-\d\dT([01]\d|2[0-3]):\d\d:\d\dZ"
+    need(isinstance(text, str) and re.fullmatch(form, text, re.ASCII), "not a time in its one form")
     try:
-        at = datetime.fromisoformat(text)
+        return datetime.fromisoformat(text)
     except ValueError as error:
         raise Wrong("not a time") from error
-    need(at.tzinfo and text.isascii(), "a time without a zone, or with odd letters")
-    return at
 
 
 # --- Signing
@@ -142,7 +169,7 @@ def said(sender, name, text):
 
 def joined(pages):
     """One thread, from the files with its pages."""
-    pages = [json.loads(Path(page).read_text(), object_pairs_hook=once) for page in pages]
+    pages = [parse(Path(page).read_text()) for page in pages]
     messages = [message for page in pages for message in page["messages"]]
     alike = len({(page["conversation"], page["total"]) for page in pages}) == 1
     need(alike and len(messages) == pages[0]["total"], "this is not all of one thread")
@@ -164,7 +191,7 @@ def reply(given, pages):
 
 def for_door(key, given, pages):
     """Signs a message, and returns what to give the tool, field by field."""
-    given = json.loads(given, object_pairs_hook=once)
+    given = parse(given)
     answers = isinstance(given, dict) and "task" in given
     if answers:
         fields(given, ("from", "text", "task"), ("id", "state"))
@@ -205,11 +232,13 @@ def opened(jws, typ):
     """The key that made this signature, and what it signs."""
     parts = jws.split(".")
     need(len(parts) == 3, "not a JWS")
-    header = json.loads(decode(parts[0]), object_pairs_hook=once)
+    header = read(parts[0])
     fields(header, ("alg", "typ", "kid"))
     need(header["alg"] == "Ed25519" and header["typ"] == typ, "another algorithm or type")
     key, signature = decode(header["kid"]), decode(parts[2])
-    need(len(key) == 32 and len(signature) == 64, "a key or signature of the wrong size")
+    need(len(signature) == 64, "a signature has 64 bytes")
+    good_point(key)
+    good_point(signature[:32])
     with tempfile.TemporaryDirectory() as folder:
         names = [Path(folder, n) for n in ("key", "signature", "text")]
         for name, data in zip(names, (DER + key, signature, ".".join(parts[:2]).encode())):
@@ -219,25 +248,30 @@ def opened(jws, typ):
             "-inkey", names[0], "-sigfile", names[1], "-in", names[2],
         )  # fmt: skip
     need(result.returncode == 0, "the signature does not fit")
-    return header["kid"], json.loads(decode(parts[1]), object_pairs_hook=once)
+    return header["kid"], read(parts[1])
 
 
 def load(path):
-    agents = json.loads(Path(path).read_text(), object_pairs_hook=once)
+    agents = parse(Path(path).read_text())
     agents = fields(agents, ("agents",))["agents"]
     seen = set()
+    need(isinstance(agents, dict), "agents, each with its keys")
     for agent, keys in agents.items():
+        need(re.fullmatch(r"[a-z][a-z0-9-]{0,31}", agent), "a bad agent name")
+        need(isinstance(keys, list), "the keys of an agent are a list")
         before = None
         for key in keys:
             fields(key, ("key", "from"), ("until", "fresh", "signedByOld"))
-            need(len(decode(key["key"])) == 32 and key["key"] not in seen, "a bad or repeated key")
+            good_point(decode(key["key"]))
+            need(key["key"] not in seen, "a key is there twice")
             seen.add(key["key"])
-            until = key.get("until")
-            need(not until or time(key["from"]) < time(until), "it ends before it starts")
+            start, until = time(key["from"]), key.get("until")
+            need("until" not in key or start < time(until), "it ends before it starts")
+            need(key.get("fresh", True) is True, "fresh is true or left out")
             need(not before or before.get("until"), "the key before it needs an end")
             fresh, handover = key.get("fresh", False), key.get("signedByOld")
-            need(fresh != bool(handover) and (fresh or before), "nothing says where it is from")
-            if handover:
+            need(fresh == ("signedByOld" not in key) and (fresh or before), "nothing says where it is from")
+            if not fresh:
                 by, said = opened(handover, "agora-key")
                 fields(said, ("agent", "key", "from"))
                 same = (said["agent"], said["key"]) == (agent, key["key"])
@@ -280,9 +314,10 @@ def check(agents, task, message, before, whole, last):
 
     need(record["from"] == sender, "another sender")
     need(record["to"] == [opener if answer else receiver], "another receiver")
+    need(isinstance(record["conversation"], str), "no conversation")
     need(record["conversation"] == message.get("contextId"), "another conversation")
     need(record["id"] == message["messageId"], "another message id")
-    need(all("text" in part for part in message["parts"]), "something that is not text")
+    need(all(map(is_text, message["parts"])), "something that is not text")
     digests = [digest(p["text"]) for p in message["parts"]]
     need(record["text"] == digests, "another text")
 
@@ -298,10 +333,13 @@ def check(agents, task, message, before, whole, last):
         need(place == "answers", "an unknown place")
         fields(where, ("task", "after", "state"))
         need(answer and where["task"] == task["id"], "another task")
+        need(where["state"] in WORDS.values(), "an unknown state")
         need(may_follow(where["state"], task["status"]["state"], last), "another state")
     notes, after = [], where.get("after", [])
     if place != "opens":
         need(isinstance(after, list) and after, "it follows nothing")
+        digests = all(isinstance(d, str) and re.fullmatch(r"[0-9a-f]{64}", d) for d in after)
+        need(digests, "it follows something that is not a digest")
         missing = len(after) - len(before)
         need(missing >= 0 and after[missing:] == before, "its sender had read other messages")
         need(not whole or not missing, "messages that its sender had read are not here")
@@ -333,13 +371,17 @@ def unused(agents, message):
 # is the last, the names of what nobody signs, and what else to tell.
 
 
+def is_text(part):
+    return part.get("text") is not None
+
+
 def shown_text(message):
-    return "\n\n".join(part["text"] for part in message["parts"] if "text" in part)
+    return "\n\n".join(part["text"] for part in message["parts"] if is_text(part))
 
 
 def from_a2a(task, messages, number):
     message, more = messages[number], []
-    if task.get("artifacts") or not all("text" in p for p in message["parts"]):
+    if task.get("artifacts") or not all(map(is_text, message["parts"])):
         more = ["the message or its task also holds things that nobody signs"]
     ids = [(fact(m, "from"), m["messageId"], shown_text(m)) for m in messages[:number]]
     before = [(each[1], said(*each)) for each in ids]
@@ -460,7 +502,7 @@ def main(command, path, *pages):
         print(json.dumps(for_door(path, given, pages), indent=2, ensure_ascii=False))
         return
     agents, seen = load(path), set()
-    given = joined(pages) if pages else json.loads(given, object_pairs_hook=once)
+    given = joined(pages) if pages else parse(given)
     need(isinstance(given, dict), "this is not a task, a list of tasks or a thread")
     rows = [row(agents, seen, *each) for each in listed(given)]
     print(json.dumps(rows, indent=2, ensure_ascii=False))

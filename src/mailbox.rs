@@ -199,13 +199,29 @@ impl Content {
     }
 }
 
+/// How many levels a message may have, one inside the other. A deeper one could
+/// be stored, and then no list with it could be read.
+const DEEP: usize = 32;
+
+fn depth(value: &Value) -> usize {
+    let inside = match value {
+        Value::Array(list) => list.iter().map(depth).max(),
+        Value::Object(fields) => fields.values().map(depth).max(),
+        _ => return 0,
+    };
+    1 + inside.unwrap_or(0)
+}
+
 /// Mail for one agent. The numbers count all of it, also what is left out.
 pub struct Inbox {
     /// Sent to this agent, and not taken yet. Oldest first.
     pub waiting: (i32, Vec<Task>),
     /// Taken by this agent, and not answered yet.
     pub taken: (i32, Vec<Task>),
-    /// Sent by this agent, and answered. Newest first.
+    /// Sent to this agent, and taken back by the sender. Newest first.
+    pub canceled: (i32, Vec<Task>),
+    /// Sent by this agent, and answered. That includes words that came with
+    /// taking it. Newest first.
     pub answers: (i32, Vec<Task>),
 }
 
@@ -349,23 +365,24 @@ impl Core {
 
     /// The caller's mail, at most `limit` tasks of each sort.
     pub fn inbox(&self, call: &Call, limit: i32) -> Outcome<Inbox> {
-        use TaskState::{Completed, Failed, InputRequired, Rejected, Submitted, Working};
+        const ANSWERED: &str = "sender = ? AND (state IN ('TASK_STATE_COMPLETED',
+            'TASK_STATE_FAILED', 'TASK_STATE_REJECTED', 'TASK_STATE_INPUT_REQUIRED')
+            OR state = 'TASK_STATE_WORKING' AND receiver =
+              (SELECT author FROM entries WHERE task = tasks.id ORDER BY seq DESC LIMIT 1))";
         self.store.read(|db| {
-            let sort = |side: &str, states: &[TaskState], order: &str| {
+            let sort = |condition: &str, order: &str| {
                 let mut filter = self.visible(call);
-                filter.add(side, [call.caller.clone().into()]);
-                let marks = vec!["?"; states.len()].join(",");
-                let states = states.iter().map(|s| state_name(s).into());
-                filter.add(&format!("state IN ({marks})"), states);
+                filter.add(condition, [call.caller.clone().into()]);
                 let tasks = filter.tasks(db, order, limit)?;
                 let tasks = tasks.iter().map(|t| Self::task(db, t, None, true));
                 Ok::<_, Refusal>((filter.count(db)?, tasks.collect::<Outcome<_>>()?))
             };
-            let answered = [Completed, Failed, Rejected, InputRequired];
+            let mine = |state: &str| format!("receiver = ? AND state = 'TASK_STATE_{state}'");
             Ok(Inbox {
-                waiting: sort("receiver = ?", &[Submitted], "updated, id")?,
-                taken: sort("receiver = ?", &[Working], NEWEST)?,
-                answers: sort("sender = ?", &answered, NEWEST)?,
+                waiting: sort(&mine("SUBMITTED"), "updated, id")?,
+                taken: sort(&mine("WORKING"), NEWEST)?,
+                canceled: sort(&mine("CANCELED"), NEWEST)?,
+                answers: sort(ANSWERED, NEWEST)?,
             })
         })
     }
@@ -506,23 +523,52 @@ impl Core {
 
     /// The task in which this author already sent this messageId, if any. A
     /// client that is unsure whether a send arrived can safely send it again.
-    fn repeated(tx: &Transaction, author: &str, msg: &Message) -> Outcome<Option<String>> {
-        let before: Option<(String, String)> = tx
+    /// `state` and `artifacts` are what an answer brings beside its message.
+    fn repeated(
+        tx: &Transaction,
+        author: &str,
+        msg: &Message,
+        state: Option<&TaskState>,
+        artifacts: &[Artifact],
+    ) -> Outcome<Option<String>> {
+        let before: Option<(String, String, String)> = tx
             .query_row(
-                "SELECT task, content FROM entries WHERE author = ? AND message_id = ?",
+                "SELECT e.task, e.content, l.detail FROM entries e JOIN log l USING (seq)
+                 WHERE e.author = ? AND e.message_id = ?",
                 [author, &msg.message_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let Some((task, raw)) = before else {
+        let Some((task, raw, detail)) = before else {
             return Ok(None);
         };
         let content: Content = serde_json::from_str(&raw)?;
-        if content.message.parts != msg.parts || msg.task_id.as_ref().is_some_and(|t| *t != task) {
+        // What is stored was written and read again, which changes some numbers a
+        // little. So the same is done to what came now.
+        let (message, artifacts) = (msg.clone(), artifacts.to_vec());
+        let now = serde_json::to_string(&Content { message, artifacts })?;
+        let now: Content = serde_json::from_str(&now)?;
+        let (first, msg) = (&content.message, &now.message);
+        let signature = |m: &Message| m.metadata.as_ref().and_then(|m| m.get(EXTENSION).cloned());
+        let beside = |m: &Message| {
+            let all = m.metadata.iter().flatten();
+            all.filter(|(k, _)| *k != EXTENSION && !k.starts_with(OWN))
+                .filter(|(k, v)| *k != "kind" || *v != "message") // as good as none
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        // The log's detail ends with the state that the message left.
+        let left = |s: &TaskState| detail.ends_with(&format!(" {}", state_name(s)));
+        if first.parts != msg.parts
+            || msg.task_id.as_ref().is_some_and(|t| *t != task)
+            || (msg.context_id.is_some() && msg.context_id != first.context_id)
+            || beside(first) != beside(msg)
+            || !state.is_none_or(left)
+            || json!(content.artifacts) != json!(now.artifacts)
+        {
             return invalid("messageId was already used for another message");
         }
-        let signature = |m: &Message| m.metadata.as_ref().and_then(|m| m.get(EXTENSION).cloned());
-        if signature(&content.message) != signature(msg) {
+        if signature(first) != signature(msg) {
             return invalid(
                 "this message is here already, with another signature or none. To send it again, send exactly what you sent first",
             );
@@ -606,7 +652,7 @@ impl Core {
             to,
             task: &t.id,
             kind: &t.kind,
-            at: DateTime::from_timestamp_millis(self.store.now()).unwrap_or_default(),
+            at: DateTime::from_timestamp_millis(self.store.now()),
             before: &before,
             whole: true,
             last: true,
@@ -631,6 +677,9 @@ impl Core {
         action: &str,
         content: Option<&Content>,
     ) -> Outcome<()> {
+        if depth(&json!(content)) > DEEP {
+            return invalid(format!("a message has at most {DEEP} levels"));
+        }
         let raw = content
             .map(serde_json::to_string)
             .transpose()?
@@ -684,7 +733,7 @@ impl Core {
         msg.role = Role::User;
 
         self.store.write(|tx| {
-            if let Some(id) = Self::repeated(tx, &call.caller, &msg)? {
+            if let Some(id) = Self::repeated(tx, &call.caller, &msg, None, &[])? {
                 let Ok(t) = self.find(tx, call, &id) else {
                     return invalid("messageId was already used for another message");
                 };
@@ -804,7 +853,8 @@ impl Core {
             }
             if let Some(msg) = &mut message {
                 let task_id = msg.task_id.get_or_insert_with(|| id.to_owned()).clone();
-                if Self::repeated(tx, &call.caller, msg)?.is_some() {
+                let state = Some(&req.state);
+                if Self::repeated(tx, &call.caller, msg, state, &artifacts)?.is_some() {
                     return Self::task(tx, &t, None, true);
                 }
                 if task_id != id || msg.context_id.as_ref().is_some_and(|c| *c != t.context) {
@@ -815,8 +865,11 @@ impl Core {
             if t.state.is_terminal() {
                 return unsupported("this task is already finished");
             }
-            if message.is_none() && t.state == Working {
-                return unsupported("this task was already taken");
+            if req.state == Working && t.state == Working {
+                return unsupported(
+                    "this task was already taken, by you or by another session of yours. \
+                     To say more before you finish it, send a message in the same conversation",
+                );
             }
             t.state = req.state;
             if let Some(msg) = &message {
@@ -947,9 +1000,10 @@ impl RequestHandler for Mailbox {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::{
         policy::Rule,
-        tests::{message, message_with, start, test_policy},
+        tests::{message, message_with, reply, setup, start, task, test_policy},
     };
     use serde_json::json;
 
@@ -1003,5 +1057,174 @@ mod tests {
         f.post(200, &bob, &path, &answer("TASK_STATE_REJECTED"))
             .await;
         f.core.store.verify().unwrap();
+    }
+
+    fn answer(state: &str, id: &str, text: &str) -> serde_json::Value {
+        let mut answer = reply(state, id, text);
+        if id.is_empty() {
+            answer.as_object_mut().unwrap().remove("message");
+        }
+        answer
+    }
+
+    /// The same id with something else in it was once a success that changed
+    /// nothing.
+    #[tokio::test]
+    async fn an_id_that_was_used_for_something_else_is_refused() {
+        let (f, _dir, _) = setup().await;
+        let (ann, bob) = (f.key("ann"), f.key("bob"));
+        let send = "/agents/bob/message:send";
+        let opened = message_with("m1", "x", &json!({ "contextId": "c1" }));
+        let id = task(&f.post(200, &ann, send, &opened).await).id;
+        let again = |more| message_with("m1", "x", &more);
+        for same in [
+            json!({}),
+            json!({ "contextId": "c1" }),
+            json!({ "taskId": id }),
+        ] {
+            f.post(200, &ann, send, &again(same)).await;
+        }
+        for other in [
+            json!({ "contextId": "c2" }),
+            json!({ "metadata": { "kind": "review" } }),
+            json!({ "metadata": { "note": "x" } }),
+        ] {
+            let out = f.post(400, &ann, send, &again(other)).await;
+            assert!(out.contains("already used"), "{out}");
+        }
+
+        let path = format!("/agents/bob/tasks/{id}:respond");
+        let asked = answer("TASK_STATE_INPUT_REQUIRED", "b1", "When?");
+        f.post(200, &bob, &path, &asked).await;
+        f.post(200, &bob, &path, &asked).await;
+        let done = answer("TASK_STATE_COMPLETED", "b1", "When?");
+        let out = f.post(400, &bob, &path, &done).await;
+        assert!(out.contains("already used"), "{out}");
+        let mut more = asked.clone();
+        more["artifacts"] = json!([{ "artifactId": "a1", "parts": [{ "text": "x" }] }]);
+        f.post(400, &bob, &path, &more).await;
+        // Sent again after the task went on, it is still what was sent first.
+        let done = answer("TASK_STATE_COMPLETED", "b2", "Now.");
+        f.post(200, &bob, &path, &done).await;
+        f.post(200, &bob, &path, &asked).await;
+    }
+
+    /// What is stored reads back a little differently for some numbers, and a
+    /// part without anything in its metadata reads back with none.
+    #[tokio::test]
+    async fn an_honest_retry_works_whatever_is_in_it() {
+        let (f, _dir, _) = setup().await;
+        let (ann, bob) = (f.key("ann"), f.key("bob"));
+        let numbers: Vec<f64> = (1..13).map(|n| 1e-9 / f64::from(n) / 7.0).collect();
+        let parts = json!([
+            { "data": { "n": numbers } },
+            { "text": "x", "metadata": {} },
+            { "text": "x", "metadata": { "agora.from": "cat", "n": numbers } },
+        ]);
+        let mut hello = message_with("m1", "x", &json!({ "metadata": { "n": numbers } }));
+        hello["message"]["parts"] = parts.clone();
+        let send = "/agents/bob/message:send";
+        let id = task(&f.post(200, &ann, send, &hello).await).id;
+        f.post(200, &ann, send, &hello).await;
+        // This kind and none are the same.
+        hello["message"]["metadata"]["kind"] = json!("message");
+        f.post(200, &ann, send, &hello).await;
+
+        let mut done = answer("TASK_STATE_COMPLETED", "b1", "x");
+        done["artifacts"] =
+            json!([{ "artifactId": "a1", "parts": parts, "metadata": { "n": numbers } }]);
+        let path = format!("/agents/bob/tasks/{id}:respond");
+        f.post(200, &bob, &path, &done).await;
+        f.post(200, &bob, &path, &done).await;
+    }
+
+    #[tokio::test]
+    async fn a_task_is_taken_once() {
+        let (f, _dir, _) = setup().await;
+        let (ann, bob) = (f.key("ann"), f.key("bob"));
+        let id = f.send(&ann, "bob", "m1", "x").await.id;
+        let path = format!("/agents/bob/tasks/{id}:respond");
+        let mine = answer("TASK_STATE_WORKING", "b1", "On it.");
+        f.post(200, &bob, &path, &mine).await;
+        f.post(200, &bob, &path, &mine).await; // the same one, sent again
+        for other in [
+            answer("TASK_STATE_WORKING", "b2", "Me too."),
+            answer("TASK_STATE_WORKING", "", ""),
+        ] {
+            let out = f.post(400, &bob, &path, &other).await;
+            assert!(out.contains("already taken"), "{out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_inbox_tells_what_happened() {
+        let (f, _dir, _) = setup().await;
+        let (ann, bob) = (f.key("ann"), f.key("bob"));
+        let call = |caller: &str| Call {
+            caller: caller.into(),
+            mailbox: None,
+            door: A2A,
+            denied: Arc::default(),
+        };
+        let mail = |caller: &str| f.core.inbox(&call(caller), 10).ok().unwrap();
+        let ids = |tasks: Vec<Task>| tasks.into_iter().map(|t| t.id).collect::<Vec<_>>();
+        let first = f.send(&ann, "bob", "m1", "x").await.id;
+        let second = f.send(&ann, "bob", "m2", "x").await.id;
+        let respond = |id: &str| format!("/agents/bob/tasks/{id}:respond");
+        let taken = answer("TASK_STATE_WORKING", "", "");
+        f.post(200, &bob, &respond(&first), &taken).await;
+        assert_eq!(mail("ann").answers.0, 0); // there is nothing to read
+        let taken = answer("TASK_STATE_WORKING", "b1", "Tomorrow.");
+        f.post(200, &bob, &respond(&second), &taken).await;
+        assert_eq!(ids(mail("ann").answers.1), std::slice::from_ref(&second));
+        // Her own words after it are no answer.
+        let more = message_with("m3", "Today?", &json!({ "taskId": second }));
+        f.post(200, &ann, "/agents/bob/message:send", &more).await;
+        assert_eq!(mail("ann").answers.0, 0);
+
+        f.post(200, &ann, &format!("/tasks/{second}:cancel"), "{}")
+            .await;
+        let bobs = mail("bob");
+        assert_eq!(ids(bobs.taken.1), [first]);
+        assert_eq!(ids(bobs.canceled.1), [second]);
+        assert_eq!(mail("ann").canceled.0, 0); // she knows
+    }
+
+    /// One answer with very deep data was once accepted, and then neither side
+    /// could list its tasks.
+    #[tokio::test]
+    async fn data_that_is_too_deep_is_refused() {
+        let (f, _dir, _) = setup().await;
+        let (ann, bob) = (f.key("ann"), f.key("bob"));
+        let id = f.send(&ann, "bob", "m1", "x").await.id;
+        let path = format!("/agents/bob/tasks/{id}:respond");
+        let deep = |levels: usize| {
+            let data = (0..levels).fold(json!(1), |inner, n| {
+                if n % 2 == 0 {
+                    json!({ "a": inner })
+                } else {
+                    json!([inner])
+                }
+            });
+            json!([{ "data": data }])
+        };
+        // A message has four levels around its data, and an artifact has five.
+        let with = |message: usize, artifact: usize, note: usize| {
+            let mut done = answer("TASK_STATE_COMPLETED", "b1", "x");
+            done["message"]["parts"] = deep(message);
+            done["message"]["metadata"] = json!({ "note": deep(note) });
+            done["artifacts"] = json!([{ "artifactId": "a1", "parts": deep(artifact) }]);
+            done
+        };
+        for (message, artifact, note) in [(29, 1, 1), (1, 28, 1), (1, 1, 28), (60, 1, 1)] {
+            let out = f
+                .post(400, &bob, &path, &with(message, artifact, note))
+                .await;
+            assert!(out.contains("at most 32 levels"), "{out}");
+        }
+        f.post(200, &bob, &path, &with(28, 27, 27)).await;
+        for key in [&ann, &bob] {
+            f.get(200, key, "/tasks?includeArtifacts=true").await;
+        }
     }
 }

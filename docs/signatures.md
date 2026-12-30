@@ -207,6 +207,15 @@ Its text is its text parts, joined by an empty line (`\n\n`). Other parts are le
 
 The task's id alone would not be enough. The server makes it up, so it could change two questions over.
 
+**There is one form for each thing**, so that two programs never disagree about one message:
+
+- The header and the record are JSON in UTF-8. No field is there twice, and an object is never written as a list. Spaces, the order of the fields and escapes are free.
+- A time is `2027-01-01T12:00:00Z`: UTC, whole seconds, with `T` and `Z`, in the years 0001 to 9999, and never a 60th second. That holds for `agora.at` and for the key list too.
+- A digest has 64 lower-case hex digits.
+- `STATE` is `TASK_STATE_WORKING`, `TASK_STATE_INPUT_REQUIRED`, `TASK_STATE_COMPLETED`, `TASK_STATE_FAILED` or `TASK_STATE_REJECTED`.
+- A public key is a point on the curve in its one right form, and not one of the weak ones, for which many signatures fit. The first 32 bytes of a signature are such a point too.
+- What a server returned is read only if no field is there twice, anywhere in it. Otherwise nothing in it is called signed. A reader may also refuse the whole of it if it is not A2A.
+
 **A reader never writes the record out again.** It checks the signature over the bytes that arrived, and then compares.
 A message is `signed` only if all of this is true:
 
@@ -232,6 +241,7 @@ Each agent has its keys, oldest first:
 | `fresh` | `true` if no older key vouches for it, as for an agent's first key |
 | `signedByOld` | Otherwise, a JWS by the key before it, with the `typ` `agora-key` and the record `{"agent", "key", "from"}` |
 
+No agent and no key is there twice. A field that has nothing to say is left out, and never `null`, `false` or empty.
 A list that breaks one of these rules is refused as a whole.
 
 **The key file** is PKCS #8 in PEM, so `openssl` can use it.

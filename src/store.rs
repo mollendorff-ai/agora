@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    os::unix::fs::OpenOptionsExt,
     path::Path,
     sync::{
         Mutex,
@@ -232,6 +233,10 @@ fn head_of(db: &Connection) -> Result<(i64, String)> {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
+        // Everyone's mail is in it, so a new one is for its owner only. SQLite
+        // gives the files beside it the same mode, and names what goes wrong.
+        let mut new = std::fs::OpenOptions::new();
+        let _ = new.write(true).create_new(true).mode(0o600).open(path);
         let store = Self::with(Connection::open(path)?)?;
         store.read(|db| {
             db.pragma_update(None, "journal_mode", "WAL")?;
@@ -486,6 +491,7 @@ mod tests {
     use super::*;
     use crate::tests::{message_with, setup};
     use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
 
     /// Each of these was once called "none changed".
     #[tokio::test]
@@ -653,6 +659,26 @@ mod tests {
         }
         done.send(()).unwrap();
         checks.join().unwrap();
+    }
+
+    #[test]
+    fn only_its_owner_can_read_a_new_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("agora.db");
+        let store = Store::open(&db).unwrap();
+        store.invite("ann", chrono::Duration::hours(1)).unwrap();
+        for file in ["agora.db", "agora.db-wal", "agora.db-shm"] {
+            let mode = dir.path().join(file).metadata().unwrap().permissions();
+            assert_eq!(mode.mode() & 0o777, 0o600, "{file}");
+        }
+        drop(store);
+        // One that is there already is opened as it is.
+        std::fs::set_permissions(&db, PermissionsExt::from_mode(0o640)).unwrap();
+        assert_eq!(Store::open(&db).unwrap().head().unwrap().0, 1);
+        assert_eq!(db.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+        Store::open(&dir.path().join("nowhere/agora.db"))
+            .map(drop)
+            .unwrap_err();
     }
 
     #[test]

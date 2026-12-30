@@ -4,7 +4,9 @@
 use crate::{
     mailbox::OWN,
     policy::is_name,
-    signature::{EXTENSION, Entry, KeyList, Place, Record, Seen, Shown, read, seconds},
+    signature::{
+        EXTENSION, Entry, KeyList, Place, Record, Seen, Shown, moment, once, read, seconds,
+    },
     store::digest,
 };
 use a2a::{Task, TaskState, new_context_id, new_message_id};
@@ -214,7 +216,9 @@ impl Sign {
 
 /// Checks every message in what the server returned: one task, or a list.
 fn check(list: &KeyList, input: &str) -> Result<(Value, usize), String> {
-    let wrong = |e: serde_json::Error| format!("this is not a task or a list of tasks: {e}");
+    let not = "this is not a task or a list of tasks";
+    let wrong = |e: serde_json::Error| format!("{not}: {e}");
+    once(input.as_bytes()).map_err(|e| format!("{not}: {e}"))?;
     let input: Value = serde_json::from_str(input).map_err(wrong)?;
     let tasks: Vec<Task> = match (input.get("tasks"), input.get("task")) {
         (Some(tasks), _) => serde_json::from_value(tasks.clone()).map_err(wrong)?,
@@ -277,7 +281,7 @@ fn check_task(list: &KeyList, task: &Task, seen: &mut HashSet<(String, String)>)
             to,
             task: &task.id,
             kind: &kind,
-            at: at.parse().unwrap_or_default(),
+            at: moment(&at),
             before: before.get(..number).unwrap_or_default(),
             whole: false, // whoever asked for it may have left out the start
             last: number + 1 == messages.len(),
@@ -323,7 +327,7 @@ fn check_task(list: &KeyList, task: &Task, seen: &mut HashSet<(String, String)>)
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::{
         mcp::tests::App,
@@ -343,7 +347,7 @@ mod tests {
         own: Own,
     }
 
-    fn run(line: &str, input: &str, now: DateTime<Utc>) -> Printed {
+    pub fn run(line: &str, input: &str, now: DateTime<Utc>) -> Printed {
         let words = ["agora"].into_iter().chain(line.split_whitespace());
         let line = Line::try_parse_from(words).map_err(|e| e.to_string())?;
         line.own.run(|| Ok(input.into()), now)
@@ -373,13 +377,13 @@ mod tests {
         (out.status.success(), text(out.stdout), text(out.stderr))
     }
 
-    fn python(command: &str, file: &Path, input: &str) -> Result<String, String> {
+    pub fn python(command: &str, file: &Path, input: &str) -> Result<String, String> {
         let (good, out, wrong) = run_python(command, &[file], input);
         if good { Ok(out) } else { Err(wrong) }
     }
 
     /// The rows that it prints for a check. One that failed is also an error.
-    fn theirs(list: &Path, shown: &Value) -> Vec<Value> {
+    pub fn theirs(list: &Path, shown: &Value) -> Vec<Value> {
         let (good, out, wrong) = run_python("check", &[list], &shown.to_string());
         assert!(!out.is_empty(), "{wrong}");
         let rows: Vec<Value> = serde_json::from_str(&out).unwrap();
@@ -1305,7 +1309,7 @@ mod tests {
         // The time is the signed one, and not the server's.
         let mut other = task.clone();
         other["history"][0]["metadata"]["agora.at"] =
-            json!((Utc::now() - TimeDelta::minutes(30)).to_rfc3339());
+            json!(seconds(Utc::now() - TimeDelta::minutes(30)));
         assert_eq!(crew.words(&other), ["signed"; 3]);
         let at = |task: &Value| json(&line, &task.to_string())[0]["at"].clone();
         assert_eq!(at(&other), at(&task));
