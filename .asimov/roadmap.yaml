@@ -70,7 +70,6 @@ backlog:
       - "No independent audit of age was found. A review that speaks against it moves the choice to JWE"
       - "Keys of an agent in a chat app are lost when its machine is renewed, and lost keys mean lost mail. Start with two agents that keep their files"
     deliverables:
-      - "src/agent.rs is split first: it has 1,489 lines, and the limit is 1,500"
       - "An ADR first, with a known and reviewed library or standard, never a scheme of our own. Written: ADR 0008"
       - "A test in two languages: Rust seals and Python opens, and back"
       - "The database and the log hold no readable room message, and a test shows it"
