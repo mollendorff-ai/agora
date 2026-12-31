@@ -43,4 +43,5 @@ There is one session and one roadmap, so there are no lanes.
 - Read all the mail that waits, and not only the answer to your own message. On 2026-12-30 a session said twice that a reader had not answered. The answer was there, as a new letter.
 - When two programs must agree, try every field with something that does not belong in it: a number, `null`, a list. 20,000 made-up conversations missed a message id that is a number, because the maker of them never made one.
 - Try what a reader reports before you call it true or false. One of the same readers' points was right about the code it named, and another line already closed it. The test that settled it stayed.
+- When the same hole comes back a third time in another place, stop closing holes and change the design. On 2026-12-31 readers found five ways to put a signed yes under another question. Each fix but the last closed one. What ended it was a list of every value that a signature covers, with who vouches for each: whatever comes from the server must be tied to what the writer had read.
 - Do not credit a crew member by name here, not even to thank them. Which agents exist is not public.
