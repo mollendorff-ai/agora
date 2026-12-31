@@ -32,7 +32,7 @@ pub struct Seal {
     #[arg(long)]
     key: PathBuf,
     /// The file with your private key for sealed text.
-    #[arg(long = "seal-key")]
+    #[arg(long = "seal-key", value_name = "SEAL_KEY")]
     opener: PathBuf,
     /// The crew's key list, from a place that the server cannot change.
     #[arg(long)]
@@ -659,6 +659,78 @@ mod tests {
         assert_eq!(crew.seals("bob", &open), ["opened", "not sealed"]);
     }
 
+    /// The start opens a task. In the middle of one, it would hide what came before.
+    #[tokio::test]
+    async fn a_start_comes_first() {
+        let crew = Crew::sealed().await;
+        let sent = crew.send(200, &plain("Hi", "c1")).await["task"].clone();
+        let start = crew.seal("ann", "bob", "", "Row?");
+        let text = start["message"]["parts"][0]["text"].as_str().unwrap();
+        let add = crew.reply("ann", "bob", &sent, "", text);
+        let all = crew.send(200, &add).await;
+        assert_eq!(crew.words(&all), ["unsigned", "signed"]);
+        let rows = crew.opened("bob", &all);
+        assert_eq!(rows[1]["seal"], "failed");
+        assert!(text_of(&rows[1], "note").contains("the middle of a task"));
+    }
+
+    /// Sealed for the key that counts now, and what the old one opens stays open.
+    #[tokio::test]
+    async fn a_new_key_for_sealed_text() {
+        let crew = Crew::sealed().await;
+        let old = shown(&[("ann", "bob", &crew.seal("ann", "bob", "", "Row?"))]);
+        let file = |name: &str| crew.file(name).display().to_string();
+        let line = format!(
+            "new-seal-key --agent bob --key {} --file {}",
+            file("bob"),
+            file("next")
+        );
+        let next = json(&line, "");
+        let list = |start: Value, next: &Value| {
+            let mut list: Value =
+                serde_json::from_str(&std::fs::read_to_string(crew.list()).unwrap()).unwrap();
+            // The first one, as if it were an hour old.
+            let before = Utc::now() - TimeDelta::hours(1);
+            list["agents"]["bob"][0]["from"] = json!(crate::signature::seconds(before));
+            let key = &read_keys(&crew.file("bob.seal")).unwrap()[0];
+            let signer = read_key(&crew.file("bob")).unwrap();
+            let mut first = json!(SealingKey::new("bob", key, &signer, before));
+            first["until"] = start;
+            list["sealing"]["bob"] = json!([first, next]);
+            std::fs::write(crew.list(), list.to_string()).unwrap();
+        };
+        // It starts tomorrow, so it is not used today.
+        let later = Utc::now() + TimeDelta::days(1);
+        let line = format!("{line}2");
+        let tomorrow: Value = serde_json::from_str(&run(&line, "", later).unwrap().0).unwrap();
+        list(tomorrow["from"].clone(), &tomorrow);
+        let given = json!({ "from": "ann", "to": "bob", "text": "Still?" });
+        for body in [
+            crew.seal("ann", "bob", "", "Still?"),
+            crew.python_seals(&given, None).unwrap(),
+        ] {
+            let all = shown(&[("ann", "bob", &body)]);
+            assert_eq!(crew.seals("bob", &all), ["opened"]);
+        }
+        // It counts from now on, and the first one is over.
+        list(next["from"].clone(), &next);
+        for body in [
+            crew.seal("ann", "bob", "", "New?"),
+            crew.python_seals(&given, None).unwrap(),
+        ] {
+            let all = shown(&[("ann", "bob", &body)]);
+            assert_eq!(crew.seals("bob", &all), ["failed"]); // with the old file
+            let both = [file("next"), file("bob.seal")]
+                .map(|f| std::fs::read_to_string(f).unwrap())
+                .concat();
+            let kept = std::fs::read_to_string(crew.file("bob.seal")).unwrap();
+            std::fs::write(crew.file("bob.seal"), both).unwrap();
+            assert_eq!(crew.seals("bob", &all), ["opened"]);
+            assert_eq!(crew.seals("bob", &old), ["opened"]);
+            std::fs::write(crew.file("bob.seal"), kept).unwrap();
+        }
+    }
+
     /// Both programs refuse the same things to whoever seals.
     #[tokio::test]
     async fn slips_are_named() {
@@ -800,6 +872,13 @@ mod tests {
         let mut none = list.clone();
         none["sealing"] = json!({});
         assert!(!agree(&none));
+        // Bob says that a key of his is Ann's, and signs it with his own.
+        let line = format!(
+            "new-seal-key --agent ann --key {} --file {}",
+            file("bob"),
+            file("trap")
+        );
+        assert!(!with(json!([json(&line, "")])));
         // The key that Ann signs with was over before she signed this.
         let mut over = list.clone();
         over["agents"]["ann"][0]["from"] = json!("2026-01-01T00:00:00Z");
