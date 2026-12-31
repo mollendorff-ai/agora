@@ -145,7 +145,7 @@ def open_one(key, row):
 
 def tasks_of(given):
     need(isinstance(given, dict), "this is not a task or a list of tasks")
-    return given.get("tasks", [given.get("task", given)])
+    return signed.tasks_in(given)
 
 
 def more_pages(given):
@@ -189,6 +189,7 @@ def opened(agents, key, given):
         row.setdefault("conversation", task["contextId"])  # the server's word
         if why:
             row["seal"] = "failed"
+            row.pop("read", None)
             row["note"] = "; ".join(filter(None, (why, row.get("note"))))
             if yes:
                 row["text"] = None  # it would only look like a message
@@ -210,12 +211,16 @@ def continues(agents, key, tasks, both):
     need(tasks and len({task["contextId"] for task in tasks}) == 1, "this is not one conversation")
     rows, names = opened(agents, key, {"tasks": tasks})
     for row in bad(rows):
-        raise Wrong(f"do not add to this. Message {row['id']} fails: {row['note']}")
+        raise Wrong(f"do not add to this. Message {json.dumps(row['id'])} fails: {row['note']}")
     late = next((row for row in rows if "missing" in row), None)  # what was the question?
-    need(not late, f"earlier messages than {late and late['id']} are not here. Get all of the conversation")
-    starts = [name for row, name in zip(rows, names) if row.get("starts", {}).get("members") == both]
-    need(len(starts) == 1, "it needs exactly one start of a sealed conversation between you two")
-    return tasks[0]["contextId"], starts[0]
+    need(not late, f"earlier messages than {json.dumps(late and late['id'])} are not here. Get all of the conversation")
+    starts = [(row, name) for row, name in zip(rows, names) if row.get("starts", {}).get("members") == both]
+    who = ", ".join(f"{json.dumps(row['id'])} from {json.dumps(row['from'])}" for row, _ in starts)
+    need(
+        len(starts) == 1,
+        f"it needs exactly one start of a sealed conversation between you two, and it has: [{who}]",
+    )
+    return tasks[0]["contextId"], starts[0][1]
 
 
 def seal(key, signer, key_list, given, conversation=None):
@@ -247,16 +252,17 @@ def seal(key, signer, key_list, given, conversation=None):
     message = {"messageId": given.get("id", str(uuid4())), "contextId": context, "parts": [{"text": text}]}
     place = {"opens": {"kind": given.get("kind", "message")}}
     if "after" in given:
-        history = signed.newest([task.get("history") or [] for task in tasks], given["after"])
-        task = next(task for task in tasks if task.get("history") is history)
+        digests = [
+            [signed.said(signed.fact(m, "from"), m["messageId"], signed.shown_text(m)) for m in task.get("history") or []]
+            for task in tasks
+        ]
+        number = signed.go_on(digests, given["after"])
+        task, after = tasks[number], digests[number]
         sides = (to, sender) if "state" in given else (sender, to)
         need(
             (signed.fact(task, "from"), signed.fact(task, "to")) == sides,
             "whoever opened a task adds to it without a state, and the other one answers it with a state",
         )
-        after = [
-            signed.said(signed.fact(m, "from"), m["messageId"], signed.shown_text(m)) for m in history
-        ]
         place = {"adds": {"task": task["id"], "after": after}}
         if "state" in given:
             place = {"answers": place["adds"] | {"state": given["state"]}}

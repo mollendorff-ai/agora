@@ -183,14 +183,22 @@ def joined(pages):
     return pages[0] | {"messages": messages}
 
 
-def newest(tasks, name):
-    """The messages of the task whose newest one has this id. Its sender made that id. The id of the
-    task is the server's word, so it could stand for another question the next time."""
-    found = [(task, m) for task in tasks for m in task if name in (m.get("id"), m.get("messageId"))]
-    need(len(found) == 1, f"it needs exactly one message with the id {name}")
-    [(task, message)] = found
-    need(task[-1] is message, f"{name} is not the newest message of the task. Read what came after it")
-    return task
+def so_far(digests):
+    """Everything that a reader has read in a task, in one digest."""
+    return digest("".join(digests))
+
+
+def go_on(tasks, after):
+    """The number of the task that someone adds to, found by what they had read in it, and by nothing
+    else. A name could stand for other words the next time: the id of a task is the server's word, and
+    so is the id of a message that nobody signed."""
+    found = [number for number, digests in enumerate(tasks) if digests and so_far(digests) == after]
+    need(
+        len(found) == 1,
+        "no task in it is what you had read. Something is new there, or was changed. Check it, read it "
+        "again, and give the `read` of the last row of the task",
+    )
+    return found[0]
 
 
 def reply(given, pages):
@@ -199,12 +207,14 @@ def reply(given, pages):
     tasks = {}
     for message in thread["messages"]:
         tasks.setdefault(message["task"], []).append(message)
-    earlier = newest(tasks.values(), given["after"])
+    tasks = list(tasks.values())
+    digests = [[said(m["from"], m["id"], m["text"]) for m in task] for task in tasks]
+    number = go_on(digests, given["after"])
+    earlier, after = tasks[number], digests[number]
     opener, others = earlier[0]["from"], earlier[0]["to"]
     need(len(others) == 1 and given["from"] in (opener, *others), "the task is not yours")
     need((given["from"] != opener) == ("state" in given), "an answer has a state, and an addition has none")
     to = others[0] if given["from"] == opener else opener
-    after = [said(m["from"], m["id"], m["text"]) for m in earlier]
     return {"to": to, "task": earlier[0]["task"], "conversation": thread["conversation"]}, after
 
 
@@ -535,8 +545,18 @@ def from_door(thread, number):
     return task, message, before, whole, last, beside, note
 
 
+def tasks_in(given):
+    """The tasks in what the server returned. Another program could take another one of these."""
+    kinds = {"tasks", "task", "history", "messages", "signature"} & set(given)
+    need(len(kinds) < 2, "this is more than one of a task, a list of tasks and a thread")
+    return given.get("tasks", [given.get("task", given)])
+
+
 def listed(given):
     """For each message, how to read it. Reading one may fail, and the rest go on."""
+    door = isinstance(given.get("messages"), list) or "signature" in given
+    a2a = isinstance(given.get("tasks"), list) or isinstance(given.get("task"), dict) or "history" in given
+    need(not (door and a2a), "this is more than one of a task, a list of tasks and a thread")
     if isinstance(given.get("messages"), list):
         need("signature" not in given, "this is a thread and a message in one")
         for number in range(len(given["messages"])):
@@ -544,7 +564,7 @@ def listed(given):
     elif "signature" in given:
         yield from_door, ({"messages": [given]}, 0)
     else:
-        tasks = given.get("tasks", [given.get("task", given)])
+        tasks = tasks_in(given)
         ids = [task["id"] for task in tasks]
         for task in tasks:
             answer = task["status"].get("message")
@@ -589,10 +609,15 @@ def row(agents, seen, read, where, twice=False):
             if missing > 0:
                 out["missing"] = missing
         out["signature"] = word
+        # Nobody goes on after a message that failed. Without its history, a task was not read.
+        if (read is from_door or task.get("history")) and ("failed", "in", task["id"]) not in seen:
+            out["read"] = so_far([*(b[1] for b in before), said(sender, message["messageId"], shown_text(message))])
     except (Wrong, ValueError) as error:
         notes = [str(error)]
     except (KeyError, TypeError, AttributeError) as error:
         notes = [f"it is not whole, so copy all of it: {error}"]
+    if out["signature"] == "failed" and "task" in out:
+        seen.add(("failed", "in", out["task"]))
     if any(notes):
         out["note"] = "; ".join(filter(None, notes))
     if more:

@@ -4,7 +4,8 @@
 use crate::{
     mailbox::OWN,
     policy::is_name,
-    signature::{Entry, KeyList, Shown, once, read},
+    signature::{Entry, KeyList, Shown, read},
+    store::digest,
 };
 use a2a::Task;
 use chrono::{DateTime, Utc};
@@ -136,7 +137,7 @@ fn write_key(file: &Path, key: &str) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", file.display()))
 }
 
-fn read_key(path: &Path) -> Result<SigningKey, String> {
+pub fn read_key(path: &Path) -> Result<SigningKey, String> {
     let wrong = |e: String| format!("{}: {e}", path.display());
     let pem = std::fs::read_to_string(path).map_err(|e| wrong(e.to_string()))?;
     // The library's own reason is left out: it can say too much about a key.
@@ -173,29 +174,31 @@ fn fact(metadata: Option<&HashMap<String, Value>>, name: &str) -> String {
     value.and_then(Value::as_str).unwrap_or_default().to_owned()
 }
 
-fn read_task(path: &Path) -> Result<Task, String> {
+/// The task in this file, if it is what the reader had read.
+fn read_task(path: &Path, after: &str) -> Result<Task, String> {
     let wrong = |e: String| format!("{}: {e}", path.display());
     let text = std::fs::read_to_string(path).map_err(|e| wrong(e.to_string()))?;
-    // Programs differ on which of two counts, and the reader may have read the other.
-    once(text.as_bytes()).map_err(wrong)?;
-    let value: Value = serde_json::from_str(&text).map_err(|e| wrong(e.to_string()))?;
-    let task: Task = serde_json::from_value(value.get("task").unwrap_or(&value).clone())
-        .map_err(|e| wrong(format!("this is not a task: {e}")))?;
-    Ok(task)
+    let mut tasks = check::read_tasks(&text).map_err(wrong)?;
+    go_on(&mut tasks, after).map_err(wrong)
 }
 
-/// Whether this is the newest message of the task. Whoever adds to a task names
-/// what they have read by the id of a message, which its sender made. The id of
-/// the task is the server's word, so it could stand for another question the
-/// next time.
-fn newest(task: &Task, id: &str) -> Result<(), String> {
-    match task.history.iter().flatten().next_back() {
-        None => Err("the task has no messages. Read all of it".into()),
-        Some(message) if message.message_id == id => Ok(()),
-        Some(_) => Err(format!(
-            "{id} is not the newest message of the task. Read what came after it"
-        )),
+/// Finds the task that someone adds to by what they had read in it, and by
+/// nothing else. A name could stand for other words the next time: the id of a
+/// task is the server's word, and so is the id of a message that nobody signed.
+fn go_on(tasks: &mut Vec<Task>, after: &str) -> Result<Task, String> {
+    let is = |task: &Task| so_far(&said(task)) == Some(after.into());
+    match (
+        tasks.iter().position(is),
+        tasks.iter().filter(|t| is(t)).count(),
+    ) {
+        (Some(number), 1) => Ok(tasks.remove(number)),
+        _ => Err("no task in it is what you had read. Something is new there, or was changed. Check it, read it again, and give the `read` of the last row of the task".into()),
     }
+}
+
+/// Everything that a reader has read in a task, in one digest.
+fn so_far(said: &[String]) -> Option<String> {
+    (!said.is_empty()).then(|| digest(&said.concat()))
 }
 
 /// What a reader of this task has read: a digest of each message.
@@ -279,13 +282,20 @@ pub mod tests {
         rows.iter().map(word).collect()
     }
 
-    /// The id of the newest message of a task, or of the last one in a thread.
+    /// All of a task that has been read, or of the last task in a thread, as
+    /// `read` in a row has it.
     pub fn last_of(task: &Value) -> String {
         let task = task.get("task").unwrap_or(task);
-        let all = task.get("history").unwrap_or(&task["messages"]).as_array();
-        let last = all.unwrap().last().unwrap();
-        let id = last.get("messageId").unwrap_or(&last["id"]);
-        id.as_str().unwrap().to_owned()
+        let Some(messages) = task["messages"].as_array() else {
+            return so_far(&said(&serde_json::from_value(task.clone()).unwrap())).unwrap();
+        };
+        let last = &messages.last().unwrap()["task"];
+        let of = |m: &Value| {
+            let names = ["from", "id", "text"].map(|name| digest(m[name].as_str().unwrap()));
+            digest(&names.concat())
+        };
+        let said = messages.iter().filter(|m| m["task"] == *last).map(of);
+        so_far(&said.collect::<Vec<_>>()).unwrap()
     }
 
     pub const DONE: &str = "--state TASK_STATE_COMPLETED";
@@ -521,13 +531,20 @@ pub mod tests {
         let task = |history: Value| {
             let task = json!({ "id": "t", "contextId": "c", "status": { "state": "TASK_STATE_SUBMITTED" }, "history": history });
             std::fs::write(at("task"), task.to_string()).unwrap();
-            format!("--after m --task {} --state TASK_STATE_FINE", at("task"))
+            let after = so_far(&said(&serde_json::from_value(task).unwrap()));
+            let after = after.unwrap_or("x".into());
+            format!(
+                "--after {after} --task {} --state TASK_STATE_FINE",
+                at("task")
+            )
         };
-        no(&sign("key", &task(json!([]))), "has no messages");
-        let said = json!([{ "messageId": "m", "role": "ROLE_USER", "parts": [] }]);
-        no(&sign("key", &task(said.clone())), "unknown");
-        let old = task(said).replace("--after m", "--after l");
-        no(&sign("key", &old), "l is not the newest message");
+        no(&sign("key", &task(json!([]))), "what you had read");
+        let old = json!([{ "messageId": "m", "role": "ROLE_USER", "parts": [] }]);
+        let new = json!([old[0], { "messageId": "n", "role": "ROLE_USER", "parts": [] }]);
+        let line = task(old);
+        no(&sign("key", &line), "unknown");
+        task(new); // it is in the same file
+        no(&sign("key", &line), "what you had read");
         no(&sign("key", &format!("--task {}", at("task"))), "--after");
         let twice = r#"{"id":"t","history":[],"history":[]}"#;
         std::fs::write(at("task"), twice).unwrap();
@@ -552,6 +569,20 @@ pub mod tests {
         std::fs::write(at("list"), r#"{"agents":{}}"#).unwrap();
         let check = format!("check --key-list {}", at("list"));
         no(&check, "not a task");
+        // Two programs could each read another part of these.
+        for two in [
+            r#"{"tasks":[],"history":[]}"#,
+            r#"{"task":{},"tasks":[]}"#,
+            r#"{"messages":[],"task":{}}"#,
+            r#"{"messages":[],"tasks":[]}"#,
+            r#"{"signature":"signed","history":[]}"#,
+        ] {
+            let ours = run(&check, two, Utc::now()).unwrap_err();
+            let theirs = python("check", &dir.path().join("list"), two).unwrap_err();
+            for why in [ours, theirs] {
+                assert!(why.contains("more than one of"), "{two} {why}");
+            }
+        }
         for input in ["{}", r#"{"tasks":7}"#] {
             run(&check, input, Utc::now()).unwrap_err();
         }

@@ -225,7 +225,16 @@ fn for_how_many(file: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::signature::tests::key as signer;
+    use crate::{
+        agent::{
+            read_key,
+            tests::{Crew, json, python, run, run_script},
+        },
+        signature::{KeyList, tests::key as signer},
+    };
+    use chrono::TimeDelta;
+    use serde_json::{Value, json};
+    use std::path::Path;
 
     fn inside(text: &str) -> Inside {
         Inside {
@@ -323,5 +332,178 @@ mod tests {
             assert!(got.starts_with("what is inside"), "{got}");
         }
         no("Row?");
+    }
+
+    /// This key after a change, with a right checksum. Each number has five bits.
+    fn changed(key: &str, change: fn(&mut Vec<u32>)) -> String {
+        const LETTERS: &str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+        let start = "age1pq";
+        let mut data: Vec<u32> = key[start.len() + 1..key.len() - 6]
+            .chars()
+            .map(|c| u32::try_from(LETTERS.find(c).unwrap()).unwrap())
+            .collect();
+        change(&mut data);
+        let name = start.bytes().map(u32::from);
+        let name: Vec<u32> = name
+            .clone()
+            .map(|b| b >> 5)
+            .chain([0])
+            .chain(name.map(|b| b & 31))
+            .collect();
+        let sum = name
+            .iter()
+            .chain(&data)
+            .chain(&[0; 6])
+            .fold(1_u32, |sum, value| {
+                let parts = [
+                    0x3b6a_57b2,
+                    0x2650_8e6d,
+                    0x1ea1_19fa,
+                    0x3d42_33dd,
+                    0x2a14_62b3,
+                ];
+                let next = ((sum & 0x1ff_ffff) << 5) ^ value;
+                let of = |(bit, part): (u32, u32)| {
+                    if (sum >> (25 + bit)) & 1 == 1 {
+                        part
+                    } else {
+                        0
+                    }
+                };
+                (0..).zip(parts).map(of).fold(next, |a, b| a ^ b)
+            })
+            ^ 1;
+        data.extend((0..6).map(|n| (sum >> (5 * (5 - n))) & 31));
+        let letters = data.iter().map(|v| LETTERS.as_bytes()[*v as usize] as char);
+        format!("{start}1{}", letters.collect::<String>())
+    }
+
+    fn both_accept(crew: &Crew, list: &Value) -> bool {
+        std::fs::write(crew.list(), list.to_string()).unwrap();
+        let theirs = python("check", &crew.list(), r#"{"tasks":[]}"#);
+        let ours = KeyList::load(&crew.list());
+        assert_eq!(theirs.is_ok(), ours.is_ok(), "{theirs:?} {ours:?}");
+        ours.is_ok()
+    }
+
+    /// Its owner signs each of these, so that only the key itself is wrong.
+    #[tokio::test]
+    async fn a_wrong_key_to_seal_for_is_refused_by_both_programs() {
+        let crew = Crew::sealed().await;
+        let mut list: Value =
+            serde_json::from_str(&std::fs::read_to_string(crew.list()).unwrap()).unwrap();
+        let ann = list["sealing"]["ann"][0].clone();
+        let signer = read_key(&crew.file("ann")).unwrap();
+        let mut good = |key: &str| {
+            let mine = json!({ "agent": "ann", "key": key, "from": ann["from"] });
+            let jws = sign(&signer, "agora-sealing-key", &mine);
+            list["sealing"]["ann"] = json!([{ "key": key, "from": ann["from"], "signed": jws }]);
+            both_accept(&crew, &list)
+        };
+        let key = ann["key"].as_str().unwrap();
+        assert_eq!(changed(key, |_| {}), key);
+        assert!(good(key));
+        let slip = |n: usize| {
+            let with = if key.as_bytes()[n] == b'q' { "p" } else { "q" };
+            format!("{}{with}{}", &key[..n], &key[n + 1..])
+        };
+        for wrong in [
+            // Zero for its X25519 half is a point with no secret. The first two
+            // bits are of the other half.
+            changed(key, |data| {
+                data[1184 * 8 / 5] &= 0b11000;
+                data[1184 * 8 / 5 + 1..].fill(0);
+            }),
+            // A number too large for ML-KEM, too few and too many bytes, and a
+            // bit too much.
+            changed(key, |data| data[..3].fill(31)),
+            changed(key, |data| data.truncate(80)),
+            changed(key, |data| data.extend([0; 8])),
+            changed(key, |data| *data.last_mut().unwrap() |= 1),
+            "age1pq1qqqqqq".into(),
+            slip(200),
+            slip(key.len() - 1),
+            key.to_uppercase(),
+            // The older kind, which a quantum computer could open.
+            "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p".into(),
+        ] {
+            assert!(!good(&wrong), "{wrong}");
+        }
+    }
+
+    /// Both programs accept the same key lists, and no others.
+    #[tokio::test]
+    async fn only_its_owner_puts_a_sealing_key_on_the_list() {
+        let crew = Crew::sealed().await;
+        let list: Value =
+            serde_json::from_str(&std::fs::read_to_string(crew.list()).unwrap()).unwrap();
+        let agree = |list: &Value| both_accept(&crew, list);
+        assert!(agree(&list));
+        let ann = &list["sealing"]["ann"][0];
+        let file = |name: &str| crew.file(name).display().to_string();
+        let line = format!(
+            "new-seal-key --agent ann --key {} --file {}",
+            file("ann"),
+            file("next")
+        );
+        let later = Utc::now() + TimeDelta::days(1);
+        let next: Value = serde_json::from_str(&run(&line, "", later).unwrap().0).unwrap();
+        // The same key, made known with Python instead.
+        let files = [&*crew.file("next"), &*crew.file("ann"), Path::new("ann")];
+        let (good, out, wrong) = run_script("validation/sealing.py", "entry", &files, "");
+        assert!(good, "{wrong}");
+        let entry: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(entry["key"], next["key"]);
+
+        let with = |keys: Value| {
+            let mut list = list.clone();
+            list["sealing"]["ann"] = keys;
+            agree(&list)
+        };
+        assert!(with(json!([entry])));
+        assert!(with(json!([])));
+        assert!(!with(json!([ann, next])), "the first has no end");
+        let mut ended = ann.clone();
+        ended["until"] = next["from"].clone();
+        assert!(with(json!([ended, next])));
+        assert!(!with(json!([ended, ended])));
+        // The two do not count at the same time.
+        let mut long = ended.clone();
+        long["until"] = json!(crate::signature::seconds(later + TimeDelta::seconds(1)));
+        assert!(!with(json!([long, next])));
+        long["until"] = json!(crate::signature::seconds(later - TimeDelta::seconds(1)));
+        assert!(with(json!([long, next])));
+        assert!(!with(list["sealing"]["bob"].clone()), "it is Bob's");
+        for (field, value) in [
+            ("key", next["key"].clone()),
+            ("key", json!(7)),
+            ("from", next["from"].clone()),
+            ("from", json!("2026-12-31")),
+            ("until", ann["from"].clone()),
+            ("until", json!(null)),
+            ("signed", next["signed"].clone()),
+            ("signed", json!("a.b.c")),
+            ("signed", json!(null)),
+            ("fresh", json!(true)),
+        ] {
+            let mut bad = ann.clone();
+            bad[field] = value;
+            assert!(!with(json!([bad])), "{field} {}", bad[field]);
+        }
+        let mut none = list.clone();
+        none["sealing"] = json!({});
+        assert!(!agree(&none));
+        // Bob says that a key of his is Ann's, and signs it with his own.
+        let line = format!(
+            "new-seal-key --agent ann --key {} --file {}",
+            file("bob"),
+            file("trap")
+        );
+        assert!(!with(json!([json(&line, "")])));
+        // The key that Ann signs with was over before she signed this.
+        let mut over = list.clone();
+        over["agents"]["ann"][0]["from"] = json!("2026-01-01T00:00:00Z");
+        over["agents"]["ann"][0]["until"] = json!("2026-02-01T00:00:00Z");
+        assert!(!agree(&over));
     }
 }

@@ -2,7 +2,7 @@
 
 use super::{
     check::{check, messages, more_pages, read_tasks},
-    fact, newest, read_key,
+    fact, go_on, read_key,
     sign::{Letter, state},
     write_key,
 };
@@ -48,8 +48,8 @@ pub struct Seal {
     /// server gave it to you. Left out, it starts a new one.
     #[arg(long)]
     conversation: Option<PathBuf>,
-    /// To add to a task in it or answer one: the id of the newest message that
-    /// you have read in that task, as `open` shows it.
+    /// To add to a task in it or answer one: what you have read in that task,
+    /// `read` in its last row from `open`.
     #[arg(long, requires = "conversation")]
     after: Option<String>,
     /// For an answer: the state you leave the task in, such as `TASK_STATE_COMPLETED`.
@@ -212,6 +212,7 @@ pub fn open(list: &KeyList, keys: &[Identity], tasks: &[Task]) -> Vec<Value> {
             }
             Err(why) => {
                 row["seal"] = Shown::Failed.word().into();
+                row.as_object_mut().map(|row| row.remove("read"));
                 if !in_the_open {
                     row["text"] = Value::Null; // it would only look like a message
                 }
@@ -305,14 +306,9 @@ impl Seal {
         Ok((letter.body(&sealed, now), news))
     }
 
-    /// The task whose newest message has this id, if it is ours to go on with.
-    fn task_after(&self, id: &str, tasks: &mut Vec<Task>) -> Result<Task, String> {
-        let has = |t: &Task| messages(t).iter().filter(|m| m.message_id == id).count();
-        if tasks.iter().map(has).sum::<usize>() != 1 {
-            return Err(format!("it needs exactly one message with the id {id}"));
-        }
-        let task = tasks.remove(tasks.iter().position(|t| has(t) == 1).unwrap_or_default());
-        newest(&task, id)?;
+    /// The task where this is all that was read, if it is ours to go on with.
+    fn task_after(&self, read: &str, tasks: &mut Vec<Task>) -> Result<Task, String> {
+        let task = go_on(tasks, read)?;
         let sides = ["from", "to"].map(|name| fact(task.metadata.as_ref(), name));
         let ours = match &self.state {
             None => [&self.from, &self.to],
@@ -342,33 +338,40 @@ fn continues(
     let opened = open(list, keys, tasks);
     if let Some(row) = opened.iter().find(|row| super::failed(row)) {
         let (id, why) = (text_of(row, "id"), text_of(row, "note"));
-        return Err(format!("do not add to this. Message {id} fails: {why}"));
+        return Err(format!("do not add to this. Message {id:?} fails: {why}"));
     }
     // Whoever answers must know what the question was.
     if let Some(row) = opened.iter().find(|row| row.get("missing").is_some()) {
         let id = text_of(row, "id");
         return Err(format!(
-            "earlier messages than {id} are not here. Get all of the conversation"
+            "earlier messages than {id:?} are not here. Get all of the conversation"
         ));
     }
     // The name of a message is made from its sealed text.
-    let mut starts = opened
+    let starts: Vec<(&Value, String)> = opened
         .iter()
         .zip(&sealed)
         .filter(|(row, _)| row["starts"]["members"] == json!(both))
-        .map(|(_, sealed)| name_of(sealed));
-    match (starts.next(), starts.next()) {
-        (Some(first), None) => Ok((here.clone(), first)),
-        _ => Err("it needs exactly one start of a sealed conversation between you two".into()),
+        .map(|(row, sealed)| (row, name_of(sealed)))
+        .collect();
+    if let [(_, first)] = starts.as_slice() {
+        return Ok((here.clone(), first.clone()));
     }
+    let who =
+        |(row, _): &(&Value, String)| format!("{:?} from {}", text_of(row, "id"), row["from"]);
+    let who: Vec<String> = starts.iter().map(who).collect();
+    let who = who.join(", ");
+    Err(format!(
+        "it needs exactly one start of a sealed conversation between you two, and it has: [{who}]"
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        agent::tests::{Crew, DONE, json, last_of, python, run, run_script},
-        signature::{self, EXTENSION, Place, Record, sign},
+        agent::tests::{Crew, DONE, json, last_of, run, run_script},
+        signature::{self, EXTENSION, Place, Record},
         tests::message,
     };
     use chrono::TimeDelta;
@@ -376,7 +379,7 @@ mod tests {
     const PYTHON: &str = "validation/sealing.py";
 
     impl Crew {
-        fn file(&self, name: &str) -> PathBuf {
+        pub fn file(&self, name: &str) -> PathBuf {
             self.dir.path().join(name)
         }
 
@@ -508,7 +511,7 @@ mod tests {
 
         // Bob has only Python and the `age` command.
         let back = json!({
-            "from": "bob", "to": "ann", "after": first["message"]["messageId"],
+            "from": "bob", "to": "ann", "after": last_of(&sent),
             "state": "TASK_STATE_COMPLETED", "text": "Rowed at dawn.",
         });
         let back = crew.python_seals(&back, Some(&crew.get(&all).await));
@@ -524,7 +527,7 @@ mod tests {
         assert_eq!(more["message"]["contextId"], json!(here));
         let sent = crew.send(200, &more).await["task"].clone();
         let id = sent["id"].as_str().unwrap();
-        let line = format!("--after {} {DONE}", text_of(&more["message"], "messageId"));
+        let line = format!("--after {} {DONE}", last_of(&sent));
         let done = crew.go_on("bob", "ann", &crew.get(&all).await, &line, "Back by dawn.");
         crew.answer(200, id, &done).await;
         let add = json!({ "from": "ann", "to": "bob", "kind": "review", "id": "m5", "text": "One more dawn." });
@@ -811,7 +814,7 @@ mod tests {
             crew.keep(&shown(&[("ann", "bob", &good)]))
         );
         for (text, more) in [("", ""), ("x", "--state TASK_STATE_CANCELED")] {
-            let after = last_of(&json!({ "history": [good["message"]] }));
+            let after = last_of(&shown(&[("ann", "bob", &good)])["tasks"][0]);
             let more = more.replace("--state", &format!("--after {after} --state"));
             let line = crew.seal_line("bob", "ann", &format!("{line} {more}"));
             run(&line, text, Utc::now()).unwrap_err();
@@ -824,7 +827,7 @@ mod tests {
             ("state", "done"),
         ] {
             let mut given = json!({
-                "from": "bob", "to": "ann", "after": good["message"]["messageId"], "text": "x",
+                "from": "bob", "to": "ann", "after": last_of(&all["tasks"][0]), "text": "x",
                 "state": "TASK_STATE_COMPLETED",
             });
             given[name] = json!(value);
@@ -862,8 +865,7 @@ mod tests {
             task["history"] = json!(some);
             task
         };
-        let refused = |all: &Value, after: &Value, why: &str| {
-            let after = text_of(after, "messageId");
+        let refused = |all: &Value, after: &str, why: &str| {
             let yes = json!({
                 "from": "ann", "to": "bob", "after": after,
                 "state": "TASK_STATE_COMPLETED", "text": "Yes, go ahead.",
@@ -883,7 +885,11 @@ mod tests {
                     .all(|r| r["signature"] == "failed" && r["seal"] == "failed")
             );
             assert!(crew.words(&twice).iter().all(|word| word == "failed"));
-            refused(&twice, &history[0], "shows this task twice");
+            refused(
+                &twice,
+                &last_of(&twice["tasks"][0]),
+                "shows this task twice",
+            );
         }
         // Once, and without what came first.
         let start = crew.seal("bob", "ann", "", "Hello.");
@@ -906,7 +912,7 @@ mod tests {
             (&rows[1]["seal"], &rows[1]["missing"]),
             (&json!("opened"), &json!(1))
         );
-        refused(&cut, &late["message"], "earlier messages");
+        refused(&cut, &last_of(&cut["tasks"][1]), "earlier messages");
         // Whoever opened a task adds to it, and the other one answers it.
         let line = format!("--conversation {} {}", crew.keep(&all), after(&all));
         for (from, to, more) in [("ann", "bob", ""), ("bob", "ann", DONE)] {
@@ -921,8 +927,8 @@ mod tests {
             let wrong = crew.python_seals(&given, Some(&all)).unwrap_err();
             assert!(wrong.contains("whoever opened a task"), "{wrong}");
         }
-        // What the reader had not read yet is named.
-        refused(&all, &history[0], "not the newest message");
+        // Something newer came, which the reader had not read.
+        refused(&all, &last_of(&part("t0", &[0])), "what you had read");
     }
 
     /// What a third reader found on 2026-12-31: the id of a task is the server's
@@ -937,9 +943,11 @@ mod tests {
         let mut swapped = all.clone();
         swapped["tasks"][0]["id"] = json!("t1");
         swapped["tasks"][1]["id"] = json!("t0");
-        let read = text_of(&tidy["message"], "messageId");
+        let read = &last_of(&all["tasks"][0]);
         for (all, task) in [(&all, "t0"), (&swapped, "t1")] {
-            assert_eq!(crew.seals("bob", all), ["opened"; 2]);
+            let rows = crew.opened("bob", all);
+            assert!(rows.iter().all(|row| row["seal"] == "opened"));
+            assert_eq!(rows[0]["read"], json!(read));
             let yes = json!({
                 "from": "bob", "to": "ann", "after": read,
                 "state": "TASK_STATE_COMPLETED", "text": "Yes, go on.",
@@ -968,11 +976,38 @@ mod tests {
         inside["tasks"][0]["history"][0]["taskId"] = json!("t1");
         assert_eq!(crew.seals("bob", &inside), ["failed", "failed"]);
         assert_eq!(crew.words(&inside), ["failed", "signed"]);
-        // Two messages with one id: nobody knows which one was read.
-        let mut both = all.clone();
-        both["tasks"][1]["history"][0]["messageId"] = json!(read);
-        let line = format!("--conversation {} --after {read} {DONE}", crew.keep(&both));
-        run(&crew.seal_line("bob", "ann", &line), "Yes.", Utc::now()).unwrap_err();
+        // The first question is not where one adds to it, and the second has its
+        // name in a field that only a server would add.
+        let mut hidden = all.clone();
+        let first = hidden["tasks"][0].as_object_mut().unwrap();
+        let first = first.insert("history".into(), json!([])).unwrap();
+        hidden["tasks"][0]["status"]["message"] = first[0].clone();
+        hidden["tasks"][1]["history"][0]["id"] = first[0]["messageId"].clone();
+        let rows = crew.opened("bob", &hidden);
+        assert_eq!(rows[0]["seal"], "opened");
+        assert!(rows[0].get("read").is_none()); // nobody can go on from it
+        let line = format!(
+            "--conversation {} --after {read} {DONE}",
+            crew.keep(&hidden)
+        );
+        let wrong = run(&crew.seal_line("bob", "ann", &line), "Yes.", Utc::now()).unwrap_err();
+        assert!(wrong.contains("what you had read"), "{wrong}");
+        let mut yes = json!({ "from": "bob", "to": "ann", "after": read, "state": "TASK_STATE_COMPLETED", "text": "Yes." });
+        let wrong = crew.python_seals(&yes, Some(&hidden)).unwrap_err();
+        assert!(wrong.contains("what you had read"), "{wrong}");
+        // Ann and Bob can each use the same id, and it changes nothing.
+        let one = crew.seal("ann", "bob", "--id 1", "Row?");
+        let all = shown(&[("ann", "bob", &one)]);
+        let two = crew.go_on("bob", "ann", &all, "--id 1", "Or rest?");
+        let both = shown(&[("ann", "bob", &one), ("bob", "ann", &two)]);
+        yes["after"] = json!(last_of(&both["tasks"][0]));
+        let line = format!("--after {} {DONE}", last_of(&both["tasks"][0]));
+        for yes in [
+            crew.go_on("bob", "ann", &both, &line, "Yes."),
+            crew.python_seals(&yes, Some(&both)).unwrap(),
+        ] {
+            assert_eq!(yes["message"]["taskId"], "t0");
+        }
     }
 
     /// Each message follows one start: that one, there, and between those two.
@@ -1259,9 +1294,9 @@ mod tests {
             ("bob", json!({}), Some(&json!({ "tasks": [] })), ""),
             (
                 "bob",
-                json!({ "after": "m7" }),
+                json!({ "after": "x" }),
                 Some(&all),
-                "exactly one message",
+                "what you had read",
             ),
         ] {
             let mut change = more.clone();
@@ -1303,178 +1338,5 @@ mod tests {
         no(&crew.seal_line("ann", "bob", ""), "another sealing key");
         let wrong = crew.python_seals(&given(json!({})), None).unwrap_err();
         assert!(wrong.contains("another sealing key"), "{wrong}");
-    }
-
-    /// This key after a change, with a right checksum. Each number has five bits.
-    fn changed(key: &str, change: fn(&mut Vec<u32>)) -> String {
-        const LETTERS: &str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
-        let start = "age1pq";
-        let mut data: Vec<u32> = key[start.len() + 1..key.len() - 6]
-            .chars()
-            .map(|c| u32::try_from(LETTERS.find(c).unwrap()).unwrap())
-            .collect();
-        change(&mut data);
-        let name = start.bytes().map(u32::from);
-        let name: Vec<u32> = name
-            .clone()
-            .map(|b| b >> 5)
-            .chain([0])
-            .chain(name.map(|b| b & 31))
-            .collect();
-        let sum = name
-            .iter()
-            .chain(&data)
-            .chain(&[0; 6])
-            .fold(1_u32, |sum, value| {
-                let parts = [
-                    0x3b6a_57b2,
-                    0x2650_8e6d,
-                    0x1ea1_19fa,
-                    0x3d42_33dd,
-                    0x2a14_62b3,
-                ];
-                let next = ((sum & 0x1ff_ffff) << 5) ^ value;
-                let of = |(bit, part): (u32, u32)| {
-                    if (sum >> (25 + bit)) & 1 == 1 {
-                        part
-                    } else {
-                        0
-                    }
-                };
-                (0..).zip(parts).map(of).fold(next, |a, b| a ^ b)
-            })
-            ^ 1;
-        data.extend((0..6).map(|n| (sum >> (5 * (5 - n))) & 31));
-        let letters = data.iter().map(|v| LETTERS.as_bytes()[*v as usize] as char);
-        format!("{start}1{}", letters.collect::<String>())
-    }
-
-    fn both_accept(crew: &Crew, list: &Value) -> bool {
-        std::fs::write(crew.list(), list.to_string()).unwrap();
-        let theirs = python("check", &crew.list(), r#"{"tasks":[]}"#);
-        let ours = KeyList::load(&crew.list());
-        assert_eq!(theirs.is_ok(), ours.is_ok(), "{theirs:?} {ours:?}");
-        ours.is_ok()
-    }
-
-    /// Its owner signs each of these, so that only the key itself is wrong.
-    #[tokio::test]
-    async fn a_wrong_key_to_seal_for_is_refused_by_both_programs() {
-        let crew = Crew::sealed().await;
-        let mut list: Value =
-            serde_json::from_str(&std::fs::read_to_string(crew.list()).unwrap()).unwrap();
-        let ann = list["sealing"]["ann"][0].clone();
-        let signer = read_key(&crew.file("ann")).unwrap();
-        let mut good = |key: &str| {
-            let mine = json!({ "agent": "ann", "key": key, "from": ann["from"] });
-            let jws = sign(&signer, "agora-sealing-key", &mine);
-            list["sealing"]["ann"] = json!([{ "key": key, "from": ann["from"], "signed": jws }]);
-            both_accept(&crew, &list)
-        };
-        let key = text_of(&ann, "key");
-        assert_eq!(changed(key, |_| {}), key);
-        assert!(good(key));
-        let slip = |n: usize| {
-            let with = if key.as_bytes()[n] == b'q' { "p" } else { "q" };
-            format!("{}{with}{}", &key[..n], &key[n + 1..])
-        };
-        for wrong in [
-            // Zero for its X25519 half is a point with no secret. The first two
-            // bits are of the other half.
-            changed(key, |data| {
-                data[1184 * 8 / 5] &= 0b11000;
-                data[1184 * 8 / 5 + 1..].fill(0);
-            }),
-            // A number too large for ML-KEM, too few and too many bytes, and a
-            // bit too much.
-            changed(key, |data| data[..3].fill(31)),
-            changed(key, |data| data.truncate(80)),
-            changed(key, |data| data.extend([0; 8])),
-            changed(key, |data| *data.last_mut().unwrap() |= 1),
-            "age1pq1qqqqqq".into(),
-            slip(200),
-            slip(key.len() - 1),
-            key.to_uppercase(),
-            // The older kind, which a quantum computer could open.
-            "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p".into(),
-        ] {
-            assert!(!good(&wrong), "{wrong}");
-        }
-    }
-
-    /// Both programs accept the same key lists, and no others.
-    #[tokio::test]
-    async fn only_its_owner_puts_a_sealing_key_on_the_list() {
-        let crew = Crew::sealed().await;
-        let list: Value =
-            serde_json::from_str(&std::fs::read_to_string(crew.list()).unwrap()).unwrap();
-        let agree = |list: &Value| both_accept(&crew, list);
-        assert!(agree(&list));
-        let ann = &list["sealing"]["ann"][0];
-        let file = |name: &str| crew.file(name).display().to_string();
-        let line = format!(
-            "new-seal-key --agent ann --key {} --file {}",
-            file("ann"),
-            file("next")
-        );
-        let later = Utc::now() + TimeDelta::days(1);
-        let next: Value = serde_json::from_str(&run(&line, "", later).unwrap().0).unwrap();
-        // The same key, made known with Python instead.
-        let files = [&*crew.file("next"), &*crew.file("ann"), Path::new("ann")];
-        let (good, out, wrong) = run_script(PYTHON, "entry", &files, "");
-        assert!(good, "{wrong}");
-        let entry: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(entry["key"], next["key"]);
-
-        let with = |keys: Value| {
-            let mut list = list.clone();
-            list["sealing"]["ann"] = keys;
-            agree(&list)
-        };
-        assert!(with(json!([entry])));
-        assert!(with(json!([])));
-        assert!(!with(json!([ann, next])), "the first has no end");
-        let mut ended = ann.clone();
-        ended["until"] = next["from"].clone();
-        assert!(with(json!([ended, next])));
-        assert!(!with(json!([ended, ended])));
-        // The two do not count at the same time.
-        let mut long = ended.clone();
-        long["until"] = json!(crate::signature::seconds(later + TimeDelta::seconds(1)));
-        assert!(!with(json!([long, next])));
-        long["until"] = json!(crate::signature::seconds(later - TimeDelta::seconds(1)));
-        assert!(with(json!([long, next])));
-        assert!(!with(list["sealing"]["bob"].clone()), "it is Bob's");
-        for (field, value) in [
-            ("key", next["key"].clone()),
-            ("key", json!(7)),
-            ("from", next["from"].clone()),
-            ("from", json!("2026-12-31")),
-            ("until", ann["from"].clone()),
-            ("until", json!(null)),
-            ("signed", next["signed"].clone()),
-            ("signed", json!("a.b.c")),
-            ("signed", json!(null)),
-            ("fresh", json!(true)),
-        ] {
-            let mut bad = ann.clone();
-            bad[field] = value;
-            assert!(!with(json!([bad])), "{field} {}", bad[field]);
-        }
-        let mut none = list.clone();
-        none["sealing"] = json!({});
-        assert!(!agree(&none));
-        // Bob says that a key of his is Ann's, and signs it with his own.
-        let line = format!(
-            "new-seal-key --agent ann --key {} --file {}",
-            file("bob"),
-            file("trap")
-        );
-        assert!(!with(json!([json(&line, "")])));
-        // The key that Ann signs with was over before she signed this.
-        let mut over = list.clone();
-        over["agents"]["ann"][0]["from"] = json!("2026-01-01T00:00:00Z");
-        over["agents"]["ann"][0]["until"] = json!("2026-02-01T00:00:00Z");
-        assert!(!agree(&over));
     }
 }

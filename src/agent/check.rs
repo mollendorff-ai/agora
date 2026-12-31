@@ -1,6 +1,6 @@
 //! Checking: what a reader may rely on, message by message.
 
-use super::{fact, said};
+use super::{fact, said, so_far};
 use crate::signature::{KeyList, Place, Record, Seen, Shown, moment, once};
 use a2a::Task;
 use serde_json::{Value, json};
@@ -12,6 +12,11 @@ pub fn read_tasks(input: &str) -> Result<Vec<Task>, String> {
     let wrong = |e: serde_json::Error| format!("{not}: {e}");
     once(input.as_bytes()).map_err(|e| format!("{not}: {e}"))?;
     let input: Value = serde_json::from_str(input).map_err(wrong)?;
+    // Another program could take another one of these, and show other words.
+    let kinds = ["tasks", "task", "history", "messages", "signature"];
+    if kinds.iter().filter(|k| input.get(k).is_some()).count() > 1 {
+        return Err(format!("{not}: it is more than one of these"));
+    }
     match (input.get("tasks"), input.get("task")) {
         (Some(tasks), _) => serde_json::from_value(tasks.clone()).map_err(wrong),
         (None, one) => serde_json::from_value(one.unwrap_or(&input).clone())
@@ -96,6 +101,7 @@ fn check_task(
     let messages = messages(task);
     let before = said(task);
     let mut whole = false;
+    let mut failed = false;
     let row = |(number, message): (usize, &a2a::Message)| {
         let from = fact(message.metadata.as_ref(), "from");
         let answer = from != sender;
@@ -149,6 +155,11 @@ fn check_task(
             }),
         };
         row["signature"] = shown.word().into();
+        failed |= shown == Shown::Failed;
+        // Nobody goes on after a message that failed.
+        if let Some(read) = before.get(..=number).filter(|_| !failed) {
+            row["read"] = json!(so_far(read));
+        }
         if let Some(note) = note {
             row["note"] = note.into();
         }

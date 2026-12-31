@@ -1,6 +1,6 @@
 //! Signing: from a text to the body of the request that carries it.
 
-use super::{newest, read_key, read_task, said};
+use super::{read_key, read_task, said};
 use crate::{
     signature::{EXTENSION, Place, Record, may_answer, seconds},
     store::digest,
@@ -35,7 +35,7 @@ pub struct Sign {
     /// gave it to you. You sign that this is what you had read.
     #[arg(long, requires = "after")]
     task: Option<PathBuf>,
-    /// The id of the newest message that you have read in that task.
+    /// What you have read in that task: `read` in its last row from `check`.
     #[arg(long, requires = "task")]
     after: Option<String>,
     /// For an answer: the state you leave the task in, such as `TASK_STATE_COMPLETED`.
@@ -45,10 +45,8 @@ pub struct Sign {
 
 impl Sign {
     pub fn sign(&self, text: &str, now: DateTime<Utc>) -> Result<Value, String> {
-        let task = self.task.as_deref().map(read_task).transpose()?;
-        for (task, after) in task.iter().zip(&self.after) {
-            newest(task, after)?;
-        }
+        let read = self.task.as_deref().zip(self.after.as_deref());
+        let task = read.map(|(file, after)| read_task(file, after));
         let letter = Letter {
             key: read_key(&self.key)?,
             from: &self.from,
@@ -56,7 +54,7 @@ impl Sign {
             conversation: self.conversation.clone(),
             id: self.id.clone(),
             kind: self.kind.as_deref(),
-            task,
+            task: task.transpose()?,
             state: self.state.as_deref().map(state).transpose()?,
         };
         Ok(letter.body(text, now))
@@ -348,7 +346,7 @@ mod tests {
         for (field, value, why) in [
             ("state", json!("TASK_STATE_COMPLETED"), "one of taken"),
             ("state", json!(null), "every field is text"),
-            ("after", json!("t"), "exactly one message"),
+            ("after", json!("t"), "what you had read"),
             ("from", json!("cat"), "not yours"),
             ("from", json!("ann"), "an addition has none"),
         ] {
