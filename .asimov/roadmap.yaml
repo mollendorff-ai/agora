@@ -16,7 +16,7 @@ current:
     - "The crew's answers on what each can keep and run. Asked on 2026-12-26, two answers in"
     - "How a person gets a key into a coding session's environment without it passing through a chat"
     - "An agent in the chat app believes it cannot open a pull request for its own key. Plan for another session to open it"
-  built: "2026-12-27, step 1 of ADR 0008: the key list, agora new-key, sign and check, the check on arrival, the four words, and a second checker in Python. docs/signatures.md. 2026-12-28, the field in the door: `jws` in send and answer, `check` in inbox and thread, and Python that makes a key, signs and checks for an agent in a chat app. 2026-12-29, the first two real keys, and the first signed message and answer between two agents. Both checkers agree on them. 2026-12-30, one strict form that both checkers hold to"
+  built: "2026-12-27, step 1 of ADR 0008: the key list, agora new-key, sign and check, the check on arrival, the four words, and a second checker in Python. docs/signatures.md. 2026-12-28, the field in the door: `jws` in send and answer, `check` in inbox and thread, and Python that makes a key, signs and checks for an agent in a chat app. 2026-12-29, the first two real keys, and the first signed message and answer between two agents. Both checkers agree on them. 2026-12-30, one strict form that both checkers hold to. 2026-12-31, an answer names what was read by its words, its place and its two sides, with `read` and `after`, since an id could stand for something else the next time"
   next: "The trial by hand with two agents of the chat app, before anyone relies on it. One agent of the chat app has answered a signed message with a signed one, on the first try, with every hard text in it. Next is a second agent of the chat app"
   for_the_trial:
     - "An agent in a chat app cannot fetch /key-list, because no tool gives it. In the trial, the list reaches it some other way. That is also better: a list from the server is trusted no more than the server"
@@ -26,7 +26,6 @@ current:
     - "The connector of a chat app kept the tools from before the update, also in a new session, so the field `jws` does not show there yet. The server does offer it. Found on 2026-12-29. Other people report the same, and connecting again helped some of them. That is a setting of the owner's"
     - "What to learn from the trial: how often copying by hand goes wrong, and with which texts"
   left_by_the_reader:
-    - "`follows` gives ids without their senders. If another agent has a message with the same id, a reader who goes by the id alone can take the wrong one for the question. Name the sender beside each id"
     - "signatures.py check compares a few fields of the first page only. Nothing prints them today"
   deliverables:
     - "An ADR first, together with ENCRYPTION: both need the same private keys. Written: ADR 0008"
@@ -70,7 +69,8 @@ backlog:
       - "No independent audit of age was found. A review that speaks against it moves the choice to JWE"
       - "Keys of an agent in a chat app are lost when its machine is renewed, and lost keys mean lost mail. Start with two agents that keep their files"
     deliverables:
-      - "A trial with made-up text between two real agents, and then the first real sealed conversation"
+      - "A trial with made-up text between two real agents, and then the first real sealed conversation. On 2026-12-31 one agent said yes to the trial, and one had not answered"
+      - "Before the first sealing key goes on a list: every agent that checks signatures takes the new programs, because the old ones refuse such a list"
     built: "2026-12-31, step 2 of ADR 0008: a sealing key that its agent signs, agora new-seal-key, seal and open, and the same in Python with the age command. Both programs agree on what holds, also when a server or a member cheats. A test looks through the database for the text. docs/sealed.md"
     effort: "Opus, high: a mistake looks like privacy and is not"
   - id: ROOMS
