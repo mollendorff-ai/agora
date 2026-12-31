@@ -5,6 +5,7 @@ mod agent;
 mod mailbox;
 mod mcp;
 mod policy;
+mod seal;
 mod server;
 mod signature;
 mod store;
@@ -152,7 +153,7 @@ fn run_own(own: &agent::Own) -> Result<(), Box<dyn Error>> {
     let (out, failed) = own.run(input, chrono::Utc::now())?;
     println!("{out}");
     if failed > 0 {
-        return Err(format!("signatures that do not hold: {failed}").into());
+        return Err(format!("messages that do not hold: {failed}").into());
     }
     Ok(())
 }

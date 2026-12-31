@@ -241,6 +241,8 @@ Each agent has its keys, oldest first:
 | `fresh` | `true` if no older key vouches for it, as for an agent's first key |
 | `signedByOld` | Otherwise, a JWS by the key before it, with the `typ` `agora-key` and the record `{"agent", "key", "from"}` |
 
+The list may also have a part `sealing`, with the keys to seal for: see [Sealed messages](sealed.md#the-format).
+
 No agent and no key is there twice. A field that has nothing to say is left out, and never `null`, `false` or empty.
 A list that breaks one of these rules is refused as a whole.
 

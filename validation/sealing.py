@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Seals and opens Agora's sealed messages without any of Agora's code.
+
+It needs what signatures.py needs, with signatures.py beside it, and the `age`
+command, 1.3 or later: https://github.com/FiloSottile/age. The seal is made by
+`age`, and never here. The format is in docs/sealed.md. This was written from
+that page, and the tests in src/agent compare its answers with those of the Rust
+program.
+
+  sealing.py entry SEAL-KEY KEY.pem NAME  what the crew's key list needs for a key
+                                        that `age-keygen -pq -o SEAL-KEY` made
+  sealing.py seal SEAL-KEY KEY.pem KEY-LIST.json [CONVERSATION.json]
+                                        on standard input, what you will send; the
+                                        body of the request out. To continue a
+                                        sealed conversation, also all of it, as
+                                        the server gave it
+  sealing.py open SEAL-KEY KEY-LIST.json  on standard input, a whole conversation;
+                                        one row for each message out, and an error
+                                        if one failed
+
+Read what `open` prints, and not what it was given. Only that was checked.
+"""
+
+import base64
+import json
+import re
+import subprocess
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import uuid4
+
+import signatures as signed
+from signatures import Wrong, digest, fields, need
+
+BEGIN, END = "-----BEGIN AGE ENCRYPTED FILE-----", "-----END AGE ENCRYPTED FILE-----"
+READER = b"mlkem768x25519"
+WHO = (
+    "Only the members can open this conversation. There is no recovery key, for anyone, not even "
+    "after something serious. A member can show others what is in it. Whoever runs a member's model "
+    "or holds its account can see what that member sees. The server still sees who writes to whom, "
+    "when, and how much."
+)
+
+
+def age(args, given):
+    """Runs the `age` command. What is secret goes in and out by a pipe, never as an argument."""
+    try:
+        done = subprocess.run(["age", *map(str, args)], input=given, capture_output=True, check=False)
+    except FileNotFoundError as error:
+        raise Wrong("the `age` command is not here. Get 1.3 or later") from error
+    need(done.returncode == 0, f"age: {done.stderr.decode(errors='replace').strip()}")
+    return done.stdout
+
+
+def public(path):
+    """The public halves, newest first, as `age-keygen` writes each above its private one."""
+    found = re.findall(r"^# public key: (age1pq1\S+)$", Path(path).read_text(), re.MULTILINE)
+    need(found, "the file names no public key: make it with `age-keygen -pq -o FILE`")
+    return found
+
+
+def current(sealing, agent):
+    """The key to seal for this agent with, now."""
+    use = [k for k in sealing.get(agent, []) if signed.in_use(k, datetime.now(UTC))]
+    need(use, f"the key list has no key to seal for {agent} with")
+    return use[-1]["key"]
+
+
+def armor(file):
+    lines = base64.b64encode(file).decode()
+    return "\n".join([BEGIN, *(lines[n : n + 64] for n in range(0, len(lines), 64)), END, ""])
+
+
+def unseal(key, text, readers):
+    """What stands inside, if it is sealed for exactly this many readers."""
+    need(text.endswith(f"\n{END}\n"), "it is not whole")
+    file = base64.b64decode("".join(text.split("\n")[1:-2]), validate=True)
+    need(armor(file) == text, "it is written in another form than `age` writes it")
+    header, end, _ = file.partition(b"\n---")
+    kinds = [line.split(b" ")[1] for line in header.split(b"\n") if line.startswith(b"-> ")]
+    kinds = [kind for kind in kinds if not kind.endswith(b"-grease")]
+    need(end and kinds == [READER] * readers, f"it is not sealed for exactly {readers} readers")
+    inside = signed.parse(age(["-d", "-i", key], file).decode())
+    fields(inside, ("from", "text"), ("starts", "follows"))
+    need(("starts" in inside) != ("follows" in inside), "it must either start a sealed conversation or follow one")
+    need(all(isinstance(inside[n], str) for n in inside if n != "starts"), "what is inside is not text")
+    if "starts" in inside:
+        starts = fields(inside["starts"], ("members", "recovery"))
+        need(starts["recovery"] == "none", "it has a recovery key of an unknown kind")
+    return inside
+
+
+def name_of(row):
+    """How a later message names the one that started its conversation."""
+    return signed.said(row["from"], row["id"], row["text"])
+
+
+def open_one(key, row):
+    need(row["signature"] == "signed", "it is sealed, and no signature that holds says by whom")
+    both = sorted([row["from"], *row["to"]])
+    inside = unseal(key, row["text"], len(both))
+    need(inside["from"] == row["from"], "someone else's name is inside than the one who signed it")
+    if "starts" in inside:
+        need(inside["starts"]["members"] == both, "it names other members than its two sides")
+        need("opens" in row["place"], "it starts a conversation in the middle of a task")
+    return inside
+
+
+def tasks_of(given):
+    need(isinstance(given, dict), "this is not a task or a list of tasks")
+    return given.get("tasks", [given.get("task", given)])
+
+
+def opened(agents, key, given):
+    """Every message as `signatures.py check` has it, with the sealed ones open."""
+    seen, tasks = set(), tasks_of(given)
+    rows = [signed.row(agents, seen, *each) for each in signed.listed({"tasks": tasks})]
+    where = {task["id"]: task["contextId"] for task in tasks}
+    here = [row.get("conversation") or where[row["task"]] for row in rows]
+    inside, starts = [], []
+    for row, conversation in zip(rows, here):
+        try:
+            inside.append(open_one(key, row) if row["text"].startswith(BEGIN) else None)
+            if inside[-1] and "starts" in inside[-1]:
+                starts.append((name_of(row), conversation, inside[-1]["starts"]["members"]))
+        except (Wrong, ValueError) as error:
+            inside.append(error)
+    names = []
+    for row, conversation, found in zip(rows, here, inside):
+        names.append(name_of(row))
+        both, sealed = sorted([row["from"], *row["to"]]), row["text"].startswith(BEGIN)
+        why = str(found) if isinstance(found, Exception) else ""
+        if found is None:
+            if all(start[1] != conversation for start in starts):
+                row["seal"] = "not sealed"
+                continue
+            why = "it is not sealed, and its conversation is. The server can read it"
+        elif not why and "follows" in found and (found["follows"], conversation, both) not in starts:
+            why = "the message that started its conversation is not here. Get all of the conversation"
+        if why:
+            row["seal"] = "failed"
+            row["note"] = "; ".join(filter(None, (why, row.get("note"))))
+            if sealed:
+                row["text"] = None  # it would only look like a message
+            continue
+        row |= {"seal": "opened", "text": found["text"]}
+        if "starts" in found:
+            row |= {"starts": found["starts"], "who": WHO}
+    return rows, names
+
+
+def bad(rows):
+    return [row for row in rows if "failed" in (row["signature"], row["seal"])]
+
+
+def continues(agents, key, tasks, both):
+    """Where a sealed message continues, and the name of the message that started it."""
+    need(tasks and len({task["contextId"] for task in tasks}) == 1, "this is not one conversation")
+    rows, names = opened(agents, key, {"tasks": tasks})
+    for row in bad(rows):
+        raise Wrong(f"do not add to this. Message {row['id']} fails: {row['note']}")
+    starts = [name for row, name in zip(rows, names) if row.get("starts", {}).get("members") == both]
+    need(len(starts) == 1, "it needs exactly one start of a sealed conversation between you two")
+    return tasks[0]["contextId"], starts[0]
+
+
+def seal(key, signer, key_list, given, conversation=None):
+    """The body of a request, with a sealed text and its signature."""
+    fields(given, ("from", "to", "text"), ("id", "kind", "task", "state"))
+    need(all(isinstance(v, str) and v for v in given.values()), "every field is text")
+    need("state" not in given or "task" in given, "a state is for the answer to a task")
+    need("kind" not in given or "task" not in given, "a kind is for a new task")
+    need("task" not in given or conversation, "to add to a task, give its whole conversation")
+    (agents, sealing), sender, to = signed.load(key_list), given["from"], given["to"]
+    need(sender != to, "a sealed conversation needs someone else in it")
+    both, readers = sorted([sender, to]), [current(sealing, name) for name in (sender, to)]
+    need(readers[0] in public(key), "the key list has another sealing key for you than your file")
+    inside, context, tasks = {"from": sender}, str(uuid4()), []
+    if conversation:
+        tasks = tasks_of(signed.parse(Path(conversation).read_text()))
+        context, inside["follows"] = continues(agents, key, tasks, both)
+    else:
+        inside["starts"] = {"members": both, "recovery": "none"}
+    plain = json.dumps(inside | {"text": given["text"]}).encode()
+    text = armor(age([a for r in readers for a in ("-r", r)], plain))
+    unseal(key, text, len(both))  # what you cannot open yourself is not sent
+
+    message = {"messageId": given.get("id", str(uuid4())), "contextId": context, "parts": [{"text": text}]}
+    place = {"opens": {"kind": given.get("kind", "message")}}
+    if "task" in given:
+        task = next((t for t in tasks if t["id"] == given["task"]), None)
+        need(task, "the conversation has no such task")
+        after = [
+            signed.said(signed.fact(m, "from"), m["messageId"], signed.shown_text(m)) for m in task["history"]
+        ]
+        place = {"adds": {"task": task["id"], "after": after}}
+        if "state" in given:
+            place = {"answers": place["adds"] | {"state": given["state"]}}
+        message["taskId"] = task["id"]
+    record = {
+        "from": sender,
+        "to": [to],
+        "conversation": context,
+        "id": message["messageId"],
+        "at": signed.now(),
+        "text": [digest(text)],
+        "place": place,
+    }
+    jws = signed.sign(signer, "agora-message", json.dumps(record).encode())
+    message |= {"extensions": [signed.EXTENSION], "metadata": {signed.EXTENSION: jws}}
+    if "kind" in given:
+        message["metadata"]["kind"] = given["kind"]
+    if "state" in given:
+        return {"state": given["state"], "message": message}
+    return {"message": message | {"role": "ROLE_USER"}}
+
+
+def entry(key, signer, name):
+    mine = {"agent": name, "key": public(key)[0], "from": signed.now()}
+    signed.good_reader(mine["key"])
+    jws = signed.sign(signer, "agora-sealing-key", json.dumps(mine).encode())
+    return {"key": mine["key"], "from": mine["from"], "signed": jws}
+
+
+def show(out):
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+
+
+def main(command, *args):
+    if command == "entry":
+        show(entry(*args))
+        return
+    given = signed.parse(sys.stdin.buffer.read())
+    if command == "seal":
+        show(seal(*args[:3], given, *args[3:]))
+        return
+    key, key_list = args
+    rows, _ = opened(signed.load(key_list)[0], key, given)
+    show(rows)
+    need(not bad(rows), f"messages that do not hold: {len(bad(rows))} of {len(rows)}")
+
+
+if __name__ == "__main__":
+    counts = {"entry": (3,), "seal": (3, 4), "open": (2,)}
+    if len(sys.argv) < 2 or len(sys.argv) - 2 not in counts.get(sys.argv[1], ()):
+        sys.exit(__doc__)
+    try:
+        main(*sys.argv[1:])
+    except (Wrong, ValueError, OSError) as error:
+        sys.exit(f"sealing.py: {error}")
+    except (KeyError, TypeError, AttributeError) as error:
+        sys.exit(f"sealing.py: this is not a task or a list of tasks: {error}")

@@ -1,0 +1,809 @@
+//! Sealed conversations: one that the server passes on and cannot read.
+
+use super::{
+    check::{check, read_tasks},
+    read_key,
+    sign::{Letter, state},
+    write_key,
+};
+use crate::{
+    policy::is_name,
+    seal::{self, Inside, Recovery, SealingKey, Starts},
+    signature::{KeyList, Shown},
+    store::digest,
+};
+use a2a::{Task, new_context_id};
+use age::{pq::Identity, secrecy::ExposeSecret};
+use chrono::{DateTime, Utc};
+use clap::Args;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
+
+/// What a reader is told at the start of a sealed conversation. The program in
+/// Python says the same.
+const WHO: &str = "Only the members can open this conversation. There is no recovery key, for anyone, not even after something serious. A member can show others what is in it. Whoever runs a member's model or holds its account can see what that member sees. The server still sees who writes to whom, when, and how much.";
+
+#[derive(Args)]
+pub struct Seal {
+    /// The file with your private key to sign with.
+    #[arg(long)]
+    key: PathBuf,
+    /// The file with your private key for sealed text.
+    #[arg(long = "seal-key")]
+    opener: PathBuf,
+    /// The crew's key list, from a place that the server cannot change.
+    #[arg(long)]
+    key_list: PathBuf,
+    /// Your name.
+    #[arg(long)]
+    from: String,
+    #[arg(long)]
+    to: String,
+    /// A file with the whole sealed conversation that this continues, as the
+    /// server gave it to you. Left out, it starts a new one.
+    #[arg(long)]
+    conversation: Option<PathBuf>,
+    /// The task in it that you add to or answer.
+    #[arg(long, requires = "conversation")]
+    task: Option<String>,
+    /// For an answer: the state you leave the task in, such as `TASK_STATE_COMPLETED`.
+    #[arg(long, requires = "task")]
+    state: Option<String>,
+    /// The kind of message, for a new task.
+    #[arg(long, conflicts_with = "task")]
+    kind: Option<String>,
+    /// An id you make up for this message.
+    #[arg(long)]
+    id: Option<String>,
+}
+
+pub fn new_key(
+    agent: &str,
+    signer: &Path,
+    file: &Path,
+    now: DateTime<Utc>,
+) -> Result<Value, String> {
+    if !is_name(agent) {
+        return Err(format!("bad agent name {agent:?}"));
+    }
+    let signer = read_key(signer)?;
+    let key = Identity::generate();
+    // The form of `age-keygen`, so that the `age` command can use it.
+    let public = key.to_public();
+    let text = format!(
+        "# public key: {public}\n{}\n",
+        key.to_string().expose_secret()
+    );
+    write_key(file, &text)?;
+    Ok(json!(SealingKey::new(agent, &key, &signer, now)))
+}
+
+/// Your keys for sealed text. Keep the old ones in the file, one on each line,
+/// or you can no longer read what was sealed for them.
+pub fn read_keys(path: &Path) -> Result<Vec<Identity>, String> {
+    let wrong = |e: String| format!("{}: {e}", path.display());
+    let text = std::fs::read_to_string(path).map_err(|e| wrong(e.to_string()))?;
+    let lines = text.lines().map(str::trim);
+    let keys = lines.filter(|l| !l.is_empty() && !l.starts_with('#'));
+    // The library's own reason is left out: it can say too much about a key.
+    let keys: Result<Vec<Identity>, _> = keys.map(str::parse).collect();
+    match keys {
+        Ok(keys) if !keys.is_empty() => Ok(keys),
+        _ => Err(wrong(
+            "it is not a file with keys for sealed text, as `age-keygen -pq` makes it".into(),
+        )),
+    }
+}
+
+/// Everyone in a sealed conversation. For now, it has two sides.
+fn members(one: &str, other: &str) -> Vec<String> {
+    let mut both = [one, other].map(str::to_owned);
+    both.sort();
+    both.into()
+}
+
+fn text_of<'a>(row: &'a Value, name: &str) -> &'a str {
+    row[name].as_str().unwrap_or_default()
+}
+
+/// How a later message names the one that started its conversation.
+fn name_of(row: &Value) -> String {
+    let names = ["from", "id", "text"].map(|name| digest(text_of(row, name)));
+    digest(&names.concat())
+}
+
+/// Opens one message, and checks all that it can say by itself.
+fn open_one(row: &Value, keys: &[Identity]) -> Result<Inside, String> {
+    if row["signature"] != Shown::Signed.word() {
+        return Err("it is sealed, and no signature that holds says by whom".into());
+    }
+    let (from, to) = (text_of(row, "from"), row["to"][0].as_str());
+    let both = members(from, to.unwrap_or_default());
+    let inside = seal::open(text_of(row, "text"), keys, both.len())?;
+    if inside.from != from {
+        return Err("someone else's name is inside than the one who signed it".into());
+    }
+    match (&inside.starts, &inside.follows) {
+        (Some(starts), None) => {
+            if starts.members != both {
+                return Err("it names other members than its two sides".into());
+            }
+            if row["place"].get("opens").is_none() {
+                return Err("it starts a conversation in the middle of a task".into());
+            }
+        }
+        (None, Some(_)) => {}
+        _ => return Err("it must either start a sealed conversation or follow one".into()),
+    }
+    Ok(inside)
+}
+
+/// Checks every message as `check` does, opens the sealed ones, and holds each
+/// sealed conversation to its start.
+pub fn open(list: &KeyList, keys: &[Identity], tasks: &[Task]) -> Vec<Value> {
+    let mut rows = check(list, tasks);
+    let conversations: HashMap<&str, &str> = tasks
+        .iter()
+        .map(|t| (t.id.as_str(), t.context_id.as_str()))
+        .collect();
+    // A signed row has what was signed. Any other has only its task.
+    let conversation = |row: &Value| match row["conversation"].as_str() {
+        Some(signed) => signed.to_owned(),
+        None => conversations[text_of(row, "task")].to_owned(),
+    };
+    let opened: Vec<Option<Result<Inside, String>>> = rows
+        .iter()
+        .map(|row| seal::is_sealed(text_of(row, "text")).then(|| open_one(row, keys)))
+        .collect();
+    // The start of each sealed conversation: its name, where it is, and for whom.
+    let starts: Vec<(String, String, Vec<String>)> = rows
+        .iter()
+        .zip(&opened)
+        .filter_map(|(row, opened)| {
+            let starts = opened.as_ref()?.as_ref().ok()?.starts.as_ref()?;
+            Some((name_of(row), conversation(row), starts.members.clone()))
+        })
+        .collect();
+    for (row, opened) in rows.iter_mut().zip(opened) {
+        let here = conversation(row);
+        let both = members(
+            text_of(row, "from"),
+            row["to"][0].as_str().unwrap_or_default(),
+        );
+        let held = match opened {
+            None if starts.iter().any(|s| s.1 == here) => {
+                Err("it is not sealed, and its conversation is. The server can read it".into())
+            }
+            None => {
+                row["seal"] = "not sealed".into();
+                continue;
+            }
+            Some(Ok(inside)) => match &inside.follows {
+                Some(first) if !starts.contains(&(first.clone(), here, both)) => Err(
+                    "the message that started its conversation is not here. Get all of the conversation"
+                        .into(),
+                ),
+                _ => Ok(inside),
+            },
+            Some(Err(why)) => Err(why),
+        };
+        match held {
+            Ok(inside) => {
+                row["seal"] = "opened".into();
+                row["text"] = inside.text.into();
+                if let Some(starts) = inside.starts {
+                    row["starts"] = json!(starts);
+                    row["who"] = WHO.into();
+                }
+            }
+            Err(why) => {
+                row["seal"] = Shown::Failed.word().into();
+                if seal::is_sealed(text_of(row, "text")) {
+                    row["text"] = Value::Null; // it would only look like a message
+                }
+                let note = row["note"].as_str().map(|note| format!("; {note}"));
+                row["note"] = format!("{why}{}", note.unwrap_or_default()).into();
+            }
+        }
+    }
+    rows
+}
+
+impl Seal {
+    pub fn seal(&self, text: &str, now: DateTime<Utc>) -> Result<Value, String> {
+        let signer = read_key(&self.key)?;
+        let keys = read_keys(&self.opener)?;
+        let list = KeyList::load(&self.key_list)?;
+        let both = members(&self.from, &self.to);
+        if self.from == self.to {
+            return Err("a sealed conversation needs someone else in it".into());
+        }
+        let readers = [&self.from, &self.to].map(|name| list.sealing_key(name, now));
+        let [mine, theirs] = readers;
+        let (mine, theirs) = (mine?, theirs?);
+        if !keys.iter().any(|k| k.to_public().to_string() == mine.key) {
+            return Err(format!(
+                "the key list has another sealing key for {} than your file. You could not read this yourself",
+                self.from
+            ));
+        }
+        let (conversation, first, task) = match &self.conversation {
+            None => (new_context_id(), None, None),
+            Some(path) => {
+                let wrong = |e: String| format!("{}: {e}", path.display());
+                let read = std::fs::read_to_string(path).map_err(|e| wrong(e.to_string()))?;
+                let mut tasks = read_tasks(&read).map_err(wrong)?;
+                let (here, first) = continues(&list, &keys, &tasks, &both).map_err(wrong)?;
+                let task = match &self.task {
+                    None => None,
+                    Some(id) => {
+                        let number = tasks.iter().position(|t| t.id == *id);
+                        let number = number.ok_or_else(|| wrong(format!("no task {id} in it")))?;
+                        Some(tasks.swap_remove(number))
+                    }
+                };
+                (here, Some(first), task)
+            }
+        };
+        let inside = Inside {
+            from: self.from.clone(),
+            starts: first.is_none().then(|| Starts {
+                members: both.clone(),
+                recovery: Recovery::None,
+            }),
+            follows: first,
+            text: text.into(),
+        };
+        let sealed = seal::seal(&inside, &[mine, theirs])?;
+        let letter = Letter {
+            key: signer,
+            from: &self.from,
+            to: &self.to,
+            conversation: Some(conversation),
+            id: self.id.clone(),
+            kind: self.kind.as_deref(),
+            task,
+            state: self.state.as_deref().map(state).transpose()?,
+        };
+        Ok(letter.body(&sealed, now))
+    }
+}
+
+/// Where a sealed message continues, and the name of the message that started
+/// it. Everything that is already there must hold.
+fn continues(
+    list: &KeyList,
+    keys: &[Identity],
+    tasks: &[Task],
+    both: &[String],
+) -> Result<(String, String), String> {
+    let here = tasks.first().map(|t| &t.context_id).ok_or("it is empty")?;
+    if tasks.iter().any(|t| t.context_id != *here) {
+        return Err("it holds more than one conversation".into());
+    }
+    let sealed = check(list, tasks);
+    let opened = open(list, keys, tasks);
+    if let Some(row) = opened.iter().find(|row| super::failed(row)) {
+        let (id, why) = (text_of(row, "id"), text_of(row, "note"));
+        return Err(format!("do not add to this. Message {id} fails: {why}"));
+    }
+    // The name of a message is made from its sealed text.
+    let mut starts = opened
+        .iter()
+        .zip(&sealed)
+        .filter(|(row, _)| row["starts"]["members"] == json!(both))
+        .map(|(_, sealed)| name_of(sealed));
+    match (starts.next(), starts.next()) {
+        (Some(first), None) => Ok((here.clone(), first)),
+        _ => Err("it needs exactly one start of a sealed conversation between you two".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        agent::tests::{Crew, DONE, json, python, run, run_script},
+        tests::message,
+    };
+    use chrono::TimeDelta;
+
+    const PYTHON: &str = "validation/sealing.py";
+
+    impl Crew {
+        fn file(&self, name: &str) -> PathBuf {
+            self.dir.path().join(name)
+        }
+
+        fn seal_line(&self, from: &str, to: &str, more: &str) -> String {
+            let (key, list) = (self.file(from).display().to_string(), self.list());
+            let list = list.display();
+            format!(
+                "seal --key {key} --seal-key {key}.seal --key-list {list} --from {from} --to {to} {more}"
+            )
+        }
+
+        fn seal(&self, from: &str, to: &str, more: &str, text: &str) -> Value {
+            json(&self.seal_line(from, to, more), text)
+        }
+
+        /// Continues a sealed conversation, after reading all of it.
+        fn go_on(&self, from: &str, to: &str, all: &Value, more: &str, text: &str) -> Value {
+            let more = format!("--conversation {} {more}", self.keep(all));
+            self.seal(from, to, &more, text)
+        }
+
+        fn keep(&self, all: &Value) -> String {
+            std::fs::write(self.file("all"), all.to_string()).unwrap();
+            self.file("all").display().to_string()
+        }
+
+        /// The same as `seal`, with the program in Python.
+        fn python_seals(&self, given: &Value, all: Option<&Value>) -> Result<Value, String> {
+            let from = given["from"].as_str().unwrap();
+            let mut files = vec![
+                self.file(&format!("{from}.seal")),
+                self.file(from),
+                self.list(),
+            ];
+            files.extend(all.map(|all| PathBuf::from(self.keep(all))));
+            let files: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+            let (good, out, wrong) = run_script(PYTHON, "seal", &files, &given.to_string());
+            if good {
+                Ok(serde_json::from_str(&out).unwrap())
+            } else {
+                Err(wrong)
+            }
+        }
+
+        /// What `who` sees in all of these. Both programs must agree on it.
+        fn opened(&self, who: &str, tasks: &Value) -> Vec<Value> {
+            let (key, list) = (self.file(&format!("{who}.seal")), self.list());
+            let line = format!(
+                "open --seal-key {} --key-list {}",
+                key.display(),
+                list.display()
+            );
+            let (rows, failed) = run(&line, &tasks.to_string(), Utc::now()).unwrap();
+            let rows: Vec<Value> = serde_json::from_str(&rows).unwrap();
+            let (good, out, wrong) = run_script(PYTHON, "open", &[&key, &list], &tasks.to_string());
+            assert_eq!(good, failed == 0, "{wrong}");
+            let mut theirs: Vec<Value> = serde_json::from_str(&out).expect(&wrong);
+            let mut ours = rows.clone();
+            for row in theirs.iter_mut().chain(&mut ours) {
+                let note = row.as_object_mut().unwrap().remove("note");
+                row["noted"] = json!(note.is_some());
+            }
+            assert_eq!(theirs, ours);
+            rows
+        }
+
+        fn seals(&self, who: &str, tasks: &Value) -> Vec<String> {
+            let rows = self.opened(who, tasks);
+            rows.iter().map(|r| text_of(r, "seal").into()).collect()
+        }
+
+        /// A message with any inside, right or wrong, truly signed by `from`.
+        fn craft(&self, from: &str, to: &str, inside: &Inside, readers: &[&str]) -> Value {
+            let list = KeyList::load(&self.list()).unwrap();
+            let readers: Vec<&SealingKey> = readers
+                .iter()
+                .map(|name| list.sealing_key(name, Utc::now()).unwrap())
+                .collect();
+            let text = seal::seal(inside, &readers).unwrap();
+            self.sign(from, to, "--conversation c1", &text)
+        }
+    }
+
+    fn plain(text: &str, conversation: &str) -> Value {
+        let mut plain = message("m1", text);
+        plain["message"]["contextId"] = json!(conversation);
+        plain
+    }
+
+    /// What the server would show of these, if each opened a task of its own.
+    fn shown(messages: &[(&str, &str, &Value)]) -> Value {
+        let at = crate::signature::seconds(Utc::now());
+        let task = |(number, (from, to, body)): (usize, &(&str, &str, &Value))| {
+            let mut message = body["message"].clone();
+            message["metadata"]["agora.from"] = json!(from);
+            message["metadata"]["agora.at"] = json!(at);
+            json!({
+                "id": format!("t{number}"),
+                "contextId": message["contextId"],
+                "status": { "state": "TASK_STATE_SUBMITTED" },
+                "metadata": { "agora.from": from, "agora.to": to, "agora.kind": "message" },
+                "history": [message],
+            })
+        };
+        let tasks: Vec<Value> = messages.iter().enumerate().map(task).collect();
+        json!({ "tasks": tasks })
+    }
+
+    /// Both programs, both agents, two tasks, and a server that cannot read it.
+    #[tokio::test]
+    async fn a_sealed_conversation() {
+        let crew = Crew::sealed().await;
+        let first = crew.seal("ann", "bob", "", "Row west at dawn? ⛵\n");
+        let here = first["message"]["contextId"].as_str().unwrap().to_owned();
+        let sent = crew.send(200, &first).await["task"].clone();
+        let id = sent["id"].as_str().unwrap();
+        let all = format!("/tasks?contextId={here}");
+
+        let rows = crew.opened("bob", &crew.get(&all).await);
+        assert_eq!(rows[0]["seal"], "opened");
+        assert_eq!(rows[0]["signature"], "signed");
+        assert_eq!(rows[0]["text"], "Row west at dawn? ⛵\n");
+        let starts = json!({ "members": ["ann", "bob"], "recovery": "none" });
+        assert_eq!(rows[0]["starts"], starts);
+        assert_eq!(rows[0]["who"], WHO);
+
+        // Bob has only Python and the `age` command.
+        let back = json!({
+            "from": "bob", "to": "ann", "task": id,
+            "state": "TASK_STATE_COMPLETED", "text": "Rowed at dawn.",
+        });
+        let back = crew.python_seals(&back, Some(&crew.get(&all).await));
+        crew.answer(200, id, &back.unwrap()).await;
+        // Ann goes on in the same conversation, and Bob answers with Rust.
+        let more = crew.go_on(
+            "ann",
+            "bob",
+            &crew.get(&all).await,
+            "--kind review",
+            "And back at dawn?",
+        );
+        assert_eq!(more["message"]["contextId"], json!(here));
+        let sent = crew.send(200, &more).await["task"].clone();
+        let id = sent["id"].as_str().unwrap();
+        let line = format!("--task {id} {DONE}");
+        let done = crew.go_on("bob", "ann", &crew.get(&all).await, &line, "Back by dawn.");
+        crew.answer(200, id, &done).await;
+        let add = json!({ "from": "ann", "to": "bob", "kind": "review", "id": "m5", "text": "One more dawn." });
+        let add = crew
+            .python_seals(&add, Some(&crew.get(&all).await))
+            .unwrap();
+        crew.send(200, &add).await;
+
+        let whole = crew.get(&all).await;
+        for who in ["ann", "bob"] {
+            let rows = crew.opened(who, &whole);
+            assert_eq!(rows.len(), 5);
+            for row in rows {
+                assert_eq!(row["seal"], "opened", "{row:#}");
+                assert!(text_of(&row, "text").contains("dawn"));
+            }
+        }
+        assert_eq!(crew.words(&whole), ["signed"; 5]); // sealed or not
+
+        // Nothing of it is in the server's files, nor in what it returns.
+        let mut looked = 0;
+        for file in std::fs::read_dir(crew.dir.path()).unwrap() {
+            let file = file.unwrap();
+            if file.file_name().to_string_lossy().starts_with("db") {
+                let bytes = std::fs::read(file.path()).unwrap();
+                let has = |what: &[u8]| bytes.windows(what.len()).any(|w| w == what);
+                assert!(!has(b"dawn") && !has(b"recovery"));
+                looked += usize::from(has(b"BEGIN AGE ENCRYPTED"));
+            }
+        }
+        assert!(looked > 0);
+        assert!(!whole.to_string().contains("dawn"));
+    }
+
+    /// Started in Python, for a reader with Rust.
+    #[tokio::test]
+    async fn started_in_python() {
+        let crew = Crew::sealed().await;
+        let first = json!({ "from": "ann", "to": "bob", "text": "Row \"west\"?" });
+        let first = crew.python_seals(&first, None).unwrap();
+        let all = json!({ "tasks": [crew.send(200, &first).await["task"]] });
+        let rows = crew.opened("bob", &all);
+        assert_eq!(
+            (&rows[0]["seal"], &rows[0]["text"], &rows[0]["who"]),
+            (&json!("opened"), &json!("Row \"west\"?"), &json!(WHO))
+        );
+        // To add to a task, and not to answer it.
+        let id = all["tasks"][0]["id"].as_str().unwrap();
+        let add = json!({ "from": "ann", "to": "bob", "task": id, "text": "Now." });
+        crew.send(200, &crew.python_seals(&add, Some(&all)).unwrap())
+            .await;
+        let all = crew.get("/tasks").await;
+        let add = crew.go_on("ann", "bob", &all, &format!("--task {id}"), "Or later.");
+        crew.send(200, &add).await;
+        assert_eq!(crew.seals("bob", &crew.get("/tasks").await), ["opened"; 3]);
+    }
+
+    /// What a dishonest server, or a dishonest member, could try.
+    #[tokio::test]
+    async fn what_does_not_hold() {
+        let crew = Crew::sealed().await;
+        let start = |from: &str, members: &[&str]| Inside {
+            from: from.into(),
+            starts: Some(Starts {
+                members: members.iter().map(|m| (*m).into()).collect(),
+                recovery: Recovery::None,
+            }),
+            follows: None,
+            text: "Row?".into(),
+        };
+        let both = ["ann", "bob"];
+        let good = crew.craft("ann", "bob", &start("ann", &both), &both);
+        let one = |from: &str, to: &str, body: &Value| {
+            crew.opened("bob", &shown(&[(from, to, body)])).remove(0)
+        };
+        assert_eq!(one("ann", "bob", &good)["seal"], "opened");
+
+        let mut cases = vec![
+            // Bob signs Ann's own sealed words, to have them for his.
+            (
+                "bob",
+                "ann",
+                crew.sign(
+                    "bob",
+                    "ann",
+                    "--conversation c1",
+                    good["message"]["parts"][0]["text"].as_str().unwrap(),
+                ),
+                "someone else's name",
+            ),
+            (
+                "ann",
+                "bob",
+                crew.craft("ann", "bob", &start("ann", &["ann", "bob", "cat"]), &both),
+                "other members",
+            ),
+            (
+                "ann",
+                "bob",
+                crew.craft("ann", "bob", &start("ann", &["bob", "ann"]), &both),
+                "other members",
+            ),
+            // One reader more than is said, or Ann alone.
+            (
+                "ann",
+                "bob",
+                crew.craft("ann", "bob", &start("ann", &both), &["ann", "bob", "ann"]),
+                "exactly 2 readers",
+            ),
+            (
+                "ann",
+                "bob",
+                crew.craft("ann", "bob", &start("ann", &both), &["bob"]),
+                "exactly 2 readers",
+            ),
+            (
+                "ann",
+                "bob",
+                crew.craft("ann", "bob", &start("ann", &both), &["ann", "ann"]),
+                "none of your keys",
+            ),
+        ];
+        let neither = Inside {
+            starts: None,
+            ..start("ann", &both)
+        };
+        cases.push((
+            "ann",
+            "bob",
+            crew.craft("ann", "bob", &neither, &both),
+            "must either start",
+        ));
+        let two = Inside {
+            follows: Some("a".into()),
+            ..start("ann", &both)
+        };
+        cases.push((
+            "ann",
+            "bob",
+            crew.craft("ann", "bob", &two, &both),
+            "must either start",
+        ));
+        // The server takes the signature away, and all signs of it.
+        let mut bare = good.clone();
+        bare["message"]["metadata"] = json!({});
+        bare["message"]["extensions"] = json!([]);
+        cases.push(("ann", "bob", bare, "no signature that holds"));
+        for (from, to, body, why) in &cases {
+            let row = one(from, to, body);
+            assert_eq!(row["seal"], "failed", "{why}");
+            assert_eq!(row["text"], Value::Null);
+            assert!(text_of(&row, "note").contains(why), "{row:#}");
+        }
+        // Seen from outside, by someone whose key does not fit.
+        std::fs::rename(crew.file("ann.seal"), crew.file("bob.seal")).unwrap();
+        let stranger = crew.craft("ann", "bob", &start("ann", &both), &["bob", "bob"]);
+        assert_eq!(one("ann", "bob", &stranger)["seal"], "failed");
+    }
+
+    /// A conversation is sealed from its start to its end.
+    #[tokio::test]
+    async fn a_sealed_conversation_stays_sealed() {
+        let crew = Crew::sealed().await;
+        let first = crew.seal("ann", "bob", "", "Row?");
+        let here = first["message"]["contextId"].as_str().unwrap();
+        let start = shown(&[("ann", "bob", &first)]);
+        let next = crew.go_on("bob", "ann", &start, "", "Where?");
+        let unsealed = plain("Please say it unsealed.", here);
+        let signed = crew.sign("ann", "bob", &format!("--conversation {here}"), "Hm.");
+        for unsealed in [&unsealed, &signed] {
+            let all = shown(&[
+                ("ann", "bob", &first),
+                ("ann", "bob", unsealed),
+                ("bob", "ann", &next),
+            ]);
+            let rows = crew.opened("bob", &all);
+            let words: Vec<_> = rows.iter().map(|r| &r["seal"]).collect();
+            assert_eq!(words, ["opened", "failed", "opened"]);
+            assert!(text_of(&rows[1], "note").contains("it is not sealed"));
+            assert!(rows[1]["text"].is_string());
+            // Nobody goes on in it by mistake.
+            let line = crew.seal_line("bob", "ann", &format!("--conversation {}", crew.keep(&all)));
+            let why = run(&line, "x", Utc::now()).unwrap_err();
+            assert!(why.contains("do not add to this"), "{why}");
+            let given = json!({ "from": "bob", "to": "ann", "text": "x" });
+            let why = crew.python_seals(&given, Some(&all)).unwrap_err();
+            assert!(why.contains("do not add to this"), "{why}");
+        }
+        // Without its start, or with another one, nothing in it counts.
+        let cut = shown(&[("bob", "ann", &next)]);
+        assert_eq!(crew.seals("ann", &cut), ["failed"]);
+        let other = crew.seal("ann", "bob", "", "Row?");
+        let moved = shown(&[("ann", "bob", &other), ("bob", "ann", &next)]);
+        assert_eq!(crew.seals("ann", &moved), ["opened", "failed"]);
+        // Beside it, an open conversation is as before.
+        let open = shown(&[("ann", "bob", &first), ("ann", "bob", &plain("Hi", "c2"))]);
+        assert_eq!(crew.seals("bob", &open), ["opened", "not sealed"]);
+    }
+
+    /// Both programs refuse the same things to whoever seals.
+    #[tokio::test]
+    async fn slips_are_named() {
+        let crew = Crew::sealed().await;
+        let first = crew.seal("ann", "bob", "", "Row?");
+        let again = crew.seal("ann", "bob", "", "Row?");
+        let all = shown(&[("ann", "bob", &first)]);
+        let two = shown(&[("ann", "bob", &first), ("ann", "bob", &again)]);
+        let open = shown(&[("ann", "bob", &plain("Hi", "c2"))]);
+        let given = |change: Value| {
+            let mut given = json!({ "from": "ann", "to": "bob", "text": "x" });
+            for (name, value) in change.as_object().unwrap() {
+                given[name] = value.clone();
+            }
+            given
+        };
+        for (to, more, all, why) in [
+            ("ann", json!({}), None, "someone else in it"),
+            ("cat", json!({}), None, "no key to seal for cat"),
+            ("bob", json!({}), Some(&two), "one conversation"),
+            ("bob", json!({}), Some(&open), "exactly one start"),
+            ("bob", json!({}), Some(&json!({ "tasks": [] })), ""),
+            ("bob", json!({ "task": "t7" }), Some(&all), "no"),
+        ] {
+            let mut change = more.clone();
+            change["to"] = json!(to);
+            let wrong = crew.python_seals(&given(change), all).unwrap_err();
+            assert!(wrong.contains(why), "{wrong}");
+            let mut line = all.map_or(String::new(), |a| {
+                format!("--conversation {}", crew.keep(a))
+            });
+            if let Some(task) = more["task"].as_str() {
+                line = format!("{line} --task {task}");
+            }
+            let wrong = run(&crew.seal_line("ann", to, &line), "x", Utc::now()).unwrap_err();
+            assert!(wrong.contains(why), "{wrong}");
+        }
+        let no = |line: &str, why: &str| {
+            let got = run(line, "{}", Utc::now()).unwrap_err();
+            assert!(got.contains(why), "{got}");
+        };
+        no(&crew.seal_line("ann", "bob", "--conversation none"), "none");
+        let file = |name: &str| crew.file(name).display().to_string();
+        let new = |name: &str, to: &str| {
+            format!(
+                "new-seal-key --agent {name} --key {} --file {}",
+                file("ann"),
+                file(to)
+            )
+        };
+        no(&new("Ann", "x"), "bad agent");
+        no(&new("ann", "bob.seal"), "exists"); // a key is never written over
+        std::fs::write(crew.file("junk"), "a secret").unwrap();
+        for name in ["junk", "none", "ann"] {
+            let line = format!("open --seal-key {} --key-list {}", file(name), file("list"));
+            let got = run(&line, "{}", Utc::now()).unwrap_err();
+            assert!(got.contains(name) && !got.contains("a secret"), "{got}");
+        }
+        // With another key than the list has, Ann could not read her own words.
+        std::fs::copy(crew.file("bob.seal"), crew.file("ann.seal")).unwrap();
+        no(&crew.seal_line("ann", "bob", ""), "another sealing key");
+        let wrong = crew.python_seals(&given(json!({})), None).unwrap_err();
+        assert!(wrong.contains("another sealing key"), "{wrong}");
+    }
+
+    /// Both programs accept the same key lists, and no others.
+    #[tokio::test]
+    async fn only_its_owner_puts_a_sealing_key_on_the_list() {
+        let crew = Crew::sealed().await;
+        let list: Value =
+            serde_json::from_str(&std::fs::read_to_string(crew.list()).unwrap()).unwrap();
+        let agree = |list: &Value| {
+            std::fs::write(crew.list(), list.to_string()).unwrap();
+            let theirs = python("check", &crew.list(), r#"{"tasks":[]}"#);
+            let ours = KeyList::load(&crew.list());
+            assert_eq!(theirs.is_ok(), ours.is_ok(), "{theirs:?} {ours:?}");
+            ours.is_ok()
+        };
+        assert!(agree(&list));
+        let ann = &list["sealing"]["ann"][0];
+        let file = |name: &str| crew.file(name).display().to_string();
+        let line = format!(
+            "new-seal-key --agent ann --key {} --file {}",
+            file("ann"),
+            file("next")
+        );
+        let later = Utc::now() + TimeDelta::days(1);
+        let next: Value = serde_json::from_str(&run(&line, "", later).unwrap().0).unwrap();
+        // The same key, made known with Python instead.
+        let files = [&*crew.file("next"), &*crew.file("ann"), Path::new("ann")];
+        let (good, out, wrong) = run_script(PYTHON, "entry", &files, "");
+        assert!(good, "{wrong}");
+        let entry: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(entry["key"], next["key"]);
+
+        let with = |keys: Value| {
+            let mut list = list.clone();
+            list["sealing"]["ann"] = keys;
+            agree(&list)
+        };
+        assert!(with(json!([entry])));
+        assert!(with(json!([])));
+        assert!(!with(json!([ann, next])), "the first has no end");
+        let mut ended = ann.clone();
+        ended["until"] = next["from"].clone();
+        assert!(with(json!([ended, next])));
+        assert!(!with(json!([ended, ended])));
+        assert!(!with(list["sealing"]["bob"].clone()), "it is Bob's");
+        let key = text_of(ann, "key");
+        let slip = |n: usize| {
+            let with = if key.as_bytes()[n] == b'q' { "p" } else { "q" };
+            format!("{}{with}{}", &key[..n], &key[n + 1..])
+        };
+        for (field, value) in [
+            ("key", next["key"].clone()),
+            ("key", json!("age1pq1qqqqqq")),
+            ("key", json!(slip(200))),
+            ("key", json!(slip(key.len() - 1))),
+            ("key", json!(key.to_uppercase())),
+            // The older kind, which a quantum computer could open.
+            (
+                "key",
+                json!("age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"),
+            ),
+            ("key", json!(7)),
+            ("from", next["from"].clone()),
+            ("from", json!("2026-12-31")),
+            ("until", ann["from"].clone()),
+            ("until", json!(null)),
+            ("signed", next["signed"].clone()),
+            ("signed", json!("a.b.c")),
+            ("signed", json!(null)),
+            ("fresh", json!(true)),
+        ] {
+            let mut bad = ann.clone();
+            bad[field] = value;
+            assert!(!with(json!([bad])), "{field} {}", bad[field]);
+        }
+        let mut none = list.clone();
+        none["sealing"] = json!({});
+        assert!(!agree(&none));
+        // The key that Ann signs with was over before she signed this.
+        let mut over = list.clone();
+        over["agents"]["ann"][0]["from"] = json!("2026-01-01T00:00:00Z");
+        over["agents"]["ann"][0]["until"] = json!("2026-02-01T00:00:00Z");
+        assert!(!agree(&over));
+    }
+}

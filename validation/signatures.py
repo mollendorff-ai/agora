@@ -251,9 +251,70 @@ def opened(jws, typ):
     return header["kid"], read(parts[1])
 
 
+def good_reader(text):
+    """A key that `age` seals for: `age1pq1` and Bech32 (BIP 173) of ML-KEM-768 and X25519."""
+    letters, start = "qpzry9x8gf2tvdw0s3jn54khce6mua7l", "age1pq"
+    need(isinstance(text, str) and re.fullmatch(f"{start}1[{letters}]{{6,}}", text), "not a key to seal for")
+    data = [letters.index(c) for c in text[len(start) + 1 :]]
+    check = 1
+    for value in [*(ord(c) >> 5 for c in start), 0, *(ord(c) & 31 for c in start), *data]:
+        top, check = check >> 25, (check & 0x1FFFFFF) << 5 ^ value
+        for bit, part in enumerate((0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)):
+            check ^= part if top >> bit & 1 else 0
+    need(check == 1, "a key to seal for with a slip in it")
+    bits = "".join(f"{value:05b}" for value in data[:-6])
+    whole = len(bits) // 8 * 8
+    need(len(bits) - whole < 5 and "1" not in bits[whole:], "not a key to seal for in its one form")
+    raw = int(bits[:whole] or "0", 2).to_bytes(whole // 8)
+    need(len(raw) == 1184 + 32, "a key to seal for has 1216 bytes")
+    lattice = int.from_bytes(raw[:1152], "little")
+    need(all(lattice >> 12 * n & 0xFFF < 3329 for n in range(768)), "not a key to seal for: ML-KEM")
+    p, u = 2**255 - 19, int.from_bytes(raw[1184:], "little") % 2**255
+    # The points of a small order (RFC 7748, 6.1), for which there is no secret.
+    small = "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"
+    other = "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"
+    weak = {0, 1, p - 1, *(int.from_bytes(bytes.fromhex(h), "little") for h in (small, other))}
+    need(u % p not in weak, "not a key to seal for: X25519")
+
+
+def check_sealing(agents, sealing):
+    """The keys to seal for. Each is signed with a key that its agent signs with."""
+    seen = set()
+    need(isinstance(sealing, dict) and sealing, "sealing has agents, each with its keys")
+    for agent, keys in sealing.items():
+        need(isinstance(keys, list), "the sealing keys of an agent are a list")
+        before = None
+        for key in keys:
+            fields(key, ("key", "from", "signed"), ("until",))
+            good_reader(key["key"])
+            need(key["key"] not in seen, "a sealing key is there twice")
+            seen.add(key["key"])
+            start = time(key["from"])
+            need("until" not in key or start < time(key["until"]), "it ends before it starts")
+            need(not before or before.get("until"), "the sealing key before it needs an end")
+            need(isinstance(key["signed"], str), "its agent signs it")
+            by, said = opened(key["signed"], "agora-sealing-key")
+            fields(said, ("agent", "key", "from"))
+            same = (said["agent"], said["key"], said["from"]) == (agent, key["key"], key["from"])
+            need(same and any(k["key"] == by and in_use(k, start) for k in agents.get(agent, [])),
+                 "its agent did not sign it")  # fmt: skip
+            before = key
+
+
+def in_use(key, at):
+    return time(key["from"]) <= at and not ("until" in key and time(key["until"]) <= at)
+
+
 def load(path):
-    agents = parse(Path(path).read_text())
-    agents = fields(agents, ("agents",))["agents"]
+    """The crew's key list: the keys that agents sign with, and those to seal for."""
+    given = fields(parse(Path(path).read_text()), ("agents",), ("sealing",))
+    agents, sealing = check_agents(given["agents"]), given.get("sealing", {})
+    if "sealing" in given:
+        check_sealing(agents, sealing)
+    return agents, sealing
+
+
+def check_agents(agents):
     seen = set()
     need(isinstance(agents, dict), "agents, each with its keys")
     for agent, keys in agents.items():
@@ -362,7 +423,7 @@ def unused(agents, message):
     except Wrong:
         return ""
     for key in agents.get(sender, []):
-        if time(key["from"]) <= at and not (key.get("until") and time(key["until"]) <= at):
+        if in_use(key, at):
             return f"{sender} has a key to sign with, and did not use it"
     return ""
 
@@ -504,7 +565,7 @@ def main(command, path, *pages):
     if command == "door":
         print(json.dumps(for_door(path, given, pages), indent=2, ensure_ascii=False))
         return
-    agents, seen = load(path), set()
+    (agents, _), seen = load(path), set()
     given = joined(pages) if pages else parse(given)
     need(isinstance(given, dict), "this is not a task, a list of tasks or a thread")
     rows = [row(agents, seen, *each) for each in listed(given)]

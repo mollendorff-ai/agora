@@ -4,7 +4,7 @@
 //!
 //! The format is on one page: `docs/signatures.md`.
 
-use crate::{policy::is_name, store::digest};
+use crate::{policy::is_name, seal::SealingKey, store::digest};
 use a2a::{Message, Part, TaskState};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Datelike, TimeDelta, Utc};
@@ -49,7 +49,7 @@ pub fn public(key: &SigningKey) -> String {
     URL_SAFE_NO_PAD.encode(key.verifying_key().as_bytes())
 }
 
-fn sign(key: &SigningKey, typ: &str, payload: &impl Serialize) -> String {
+pub fn sign(key: &SigningKey, typ: &str, payload: &impl Serialize) -> String {
     let encode = |bytes| URL_SAFE_NO_PAD.encode::<Vec<u8>>(bytes);
     let header = Header {
         alg: ALGORITHM.into(),
@@ -84,7 +84,7 @@ fn verifying(key: &str) -> Result<VerifyingKey, String> {
 /// Reads JSON that has the one right form: every object is written as an
 /// object, every time as `2027-01-01T12:00:00Z`, and nothing is said twice or
 /// left empty. Another program reads the same, so the two cannot disagree.
-fn exact<T: DeserializeOwned + Serialize>(json: &[u8]) -> Result<T, String> {
+pub fn exact<T: DeserializeOwned + Serialize>(json: &[u8]) -> Result<T, String> {
     once(json)?;
     let read: T = serde_json::from_slice(json).map_err(|e| e.to_string())?;
     let given: Value = serde_json::from_slice(json).map_err(|e| e.to_string())?;
@@ -103,13 +103,13 @@ pub fn moment(text: &str) -> Option<DateTime<Utc>> {
     (same && seconds(at) == at && (1..=9999).contains(&at.year())).then_some(at)
 }
 
-fn time<'de, D: Deserializer<'de>>(from: D) -> Result<DateTime<Utc>, D::Error> {
+pub fn time<'de, D: Deserializer<'de>>(from: D) -> Result<DateTime<Utc>, D::Error> {
     let text = String::deserialize(from)?;
     moment(&text).ok_or_else(|| D::Error::custom(format!("{text:?} is not a time in its one form")))
 }
 
 /// Like [`time`], for one that may be left out.
-fn some_time<'de, D: Deserializer<'de>>(from: D) -> Result<Option<DateTime<Utc>>, D::Error> {
+pub fn some_time<'de, D: Deserializer<'de>>(from: D) -> Result<Option<DateTime<Utc>>, D::Error> {
     time(from).map(Some)
 }
 
@@ -165,7 +165,7 @@ pub fn once(json: &[u8]) -> Result<(), String> {
 
 /// Checks the signature, and returns the key that made it and what it signs.
 /// The caller must still find that key in the key list.
-fn open<T: DeserializeOwned + Serialize>(jws: &str, typ: &str) -> Result<(String, T), String> {
+pub fn open<T: DeserializeOwned + Serialize>(jws: &str, typ: &str) -> Result<(String, T), String> {
     let (signed, signature) = jws.rsplit_once('.').ok_or("it is not a JWS")?;
     let (header, payload) = signed.split_once('.').ok_or("it is not a JWS")?;
     let header: Header = exact(&decode(header)?).map_err(|e| format!("its header: {e}"))?;
@@ -192,6 +192,9 @@ fn open<T: DeserializeOwned + Serialize>(jws: &str, typ: &str) -> Result<(String
 #[serde(deny_unknown_fields)]
 pub struct KeyList {
     agents: BTreeMap<String, Vec<Entry>>,
+    /// The keys to seal for, oldest first. Nobody needs one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    sealing: BTreeMap<String, Vec<SealingKey>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -248,7 +251,7 @@ impl Entry {
         }
     }
 
-    fn covers(&self, at: DateTime<Utc>) -> bool {
+    pub fn covers(&self, at: DateTime<Utc>) -> bool {
         self.from <= at && self.until.is_none_or(|until| at < until)
     }
 
@@ -305,7 +308,28 @@ impl KeyList {
                 before = Some(entry);
             }
         }
+        let mut seen = BTreeSet::new();
+        for (agent, keys) in &self.sealing {
+            let mut before = None;
+            for (number, key) in (1..).zip(keys) {
+                let wrong = |why| format!("sealing key {number} of {agent}: {why}");
+                key.check(agent, self.of_agent(agent), before)
+                    .map_err(wrong)?;
+                if !seen.insert(&key.key) {
+                    return Err(wrong("it is in the list twice".into()));
+                }
+                before = Some(key);
+            }
+        }
         Ok(())
+    }
+
+    /// The key to seal for this agent with, now.
+    pub fn sealing_key(&self, agent: &str, now: DateTime<Utc>) -> Result<&SealingKey, String> {
+        let keys = self.sealing.get(agent).into_iter().flatten();
+        keys.rev()
+            .find(|k| k.covers(now))
+            .ok_or_else(|| format!("the key list has no key to seal for {agent} with"))
     }
 
     #[cfg(test)]
@@ -313,6 +337,7 @@ impl KeyList {
         let agents = agents.into_iter().map(|(name, keys)| (name.into(), keys));
         Self {
             agents: agents.collect(),
+            ..Self::default()
         }
     }
 

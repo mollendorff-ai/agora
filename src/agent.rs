@@ -1,10 +1,10 @@
-//! What an agent runs on its own computer: make a key, sign, and check. None of
-//! it needs the server, its database or its policy.
+//! What an agent runs on its own computer: make keys, sign, seal, and
+//! check. None of it needs the server, its database or its policy.
 
 use crate::{
     mailbox::OWN,
     policy::is_name,
-    signature::{Entry, KeyList, read},
+    signature::{Entry, KeyList, Shown, read},
 };
 use a2a::Task;
 use chrono::{DateTime, Utc};
@@ -23,6 +23,7 @@ use std::{
 };
 
 mod check;
+mod seal;
 mod sign;
 
 #[derive(Subcommand)]
@@ -39,6 +40,31 @@ pub enum Own {
         /// Your key until now, if you still have it. It signs the new one.
         #[arg(long)]
         old: Option<PathBuf>,
+    },
+    /// Make a key that others seal text for, on your own computer. Prints its
+    /// entry for the crew's key list, signed with your key to sign with.
+    NewSealKey {
+        /// Your name.
+        #[arg(long)]
+        agent: String,
+        /// The file with your private key to sign with.
+        #[arg(long)]
+        key: PathBuf,
+        /// Where the private key goes. An existing file is never replaced.
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Seal the text on standard input for one agent and yourself, and sign it.
+    /// Prints the body of the request to send.
+    Seal(seal::Seal),
+    /// Open a sealed conversation, whole, on standard input. Checks its
+    /// signatures and its seals.
+    Open {
+        /// The file with your private key for sealed text.
+        #[arg(long)]
+        seal_key: PathBuf,
+        #[arg(long)]
+        key_list: PathBuf,
     },
     /// Sign the text on standard input. Prints the body of the request to send.
     Sign(sign::Sign),
@@ -59,13 +85,45 @@ impl Own {
         now: DateTime<Utc>,
     ) -> Printed {
         let input = || input().map_err(|e| format!("standard input: {e}"));
-        let (out, failed) = match self {
-            Self::NewKey { agent, file, old } => (new_key(agent, file, old.as_deref(), now)?, 0),
-            Self::Sign(args) => (args.sign(&input()?, now)?, 0),
-            Self::Check { key_list } => check::check(&KeyList::load(key_list)?, &input()?)?,
+        let one = |out: Value| Ok((format!("{out:#}"), 0));
+        let rows = match self {
+            Self::NewKey { agent, file, old } => {
+                return one(new_key(agent, file, old.as_deref(), now)?);
+            }
+            Self::NewSealKey { agent, key, file } => {
+                return one(seal::new_key(agent, key, file, now)?);
+            }
+            Self::Sign(args) => return one(args.sign(&input()?, now)?),
+            Self::Seal(args) => return one(args.seal(&input()?, now)?),
+            Self::Check { key_list } => {
+                let list = KeyList::load(key_list)?;
+                check::check(&list, &check::read_tasks(&input()?)?)
+            }
+            Self::Open { seal_key, key_list } => {
+                let (list, keys) = (KeyList::load(key_list)?, seal::read_keys(seal_key)?);
+                seal::open(&list, &keys, &check::read_tasks(&input()?)?)
+            }
         };
-        Ok((format!("{out:#}"), failed))
+        let failed = rows.iter().filter(|row| failed(row)).count();
+        Ok((format!("{:#}", Value::from(rows)), failed))
     }
+}
+
+/// Whether a row says that its message does not hold.
+fn failed(row: &Value) -> bool {
+    let word = Shown::Failed.word();
+    row["signature"] == word || row["seal"] == word
+}
+
+/// Writes a private key that only its owner can read, never over another file.
+fn write_key(file: &Path, key: &str) -> Result<(), String> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(file)
+        .and_then(|mut f| f.write_all(key.as_bytes()))
+        .map_err(|e| format!("{}: {e}", file.display()))
 }
 
 fn read_key(path: &Path) -> Result<SigningKey, String> {
@@ -95,13 +153,7 @@ fn new_key(
     }
     .to_pkcs8_pem(LineEnding::LF)
     .map_err(|e| e.to_string())?;
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(file)
-        .and_then(|mut f| f.write_all(pem.as_bytes()))
-        .map_err(|e| format!("{}: {e}", file.display()))?;
+    write_key(file, &pem)?;
     Ok(json!(Entry::new(agent, &key, old.as_ref(), now)))
 }
 
@@ -159,8 +211,17 @@ pub mod tests {
     /// The checker in Python, which shares no code with this program: whether it
     /// was content, what it printed, and what it complained about.
     pub fn run_python(command: &str, files: &[&Path], input: &str) -> (bool, String, String) {
+        run_script("validation/signatures.py", command, files, input)
+    }
+
+    pub fn run_script(
+        script: &str,
+        command: &str,
+        files: &[&Path],
+        input: &str,
+    ) -> (bool, String, String) {
         let mut child = std::process::Command::new("python3")
-            .args(["validation/signatures.py", command])
+            .args([script, command])
             .args(files)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -207,6 +268,15 @@ pub mod tests {
 
     impl Crew {
         pub async fn new() -> Self {
+            Self::start(false).await
+        }
+
+        /// The same crew, and each also has a key for sealed text.
+        pub async fn sealed() -> Self {
+            Self::start(true).await
+        }
+
+        async fn start(sealed: bool) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let agents: Value = ["ann", "bob"]
                 .map(|name| {
@@ -220,9 +290,19 @@ pub mod tests {
                 .into_iter()
                 .collect();
             let list = dir.path().join("list");
-            std::fs::write(&list, json!({ "agents": agents }).to_string()).unwrap();
+            let mut keys = json!({ "agents": agents });
+            for name in ["ann", "bob"].into_iter().filter(|_| sealed) {
+                let file = dir.path().join(name).display().to_string();
+                let line = format!("new-seal-key --agent {name} --key {file} --file {file}.seal");
+                keys["sealing"][name] = json!([json(&line, "")]);
+            }
+            std::fs::write(&list, keys.to_string()).unwrap();
             let list = KeyList::load(&list).unwrap();
-            let f = start_with(&dir.path().join("db"), test_policy(), list).await;
+            let mut policy = test_policy();
+            if sealed {
+                policy.limits.message_bytes = 65_536; // a sealed text is long
+            }
+            let f = start_with(&dir.path().join("db"), policy, list).await;
             let (ann, bob) = (f.key("ann"), f.key("bob"));
             Self { dir, f, ann, bob }
         }

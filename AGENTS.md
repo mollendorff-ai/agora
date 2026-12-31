@@ -29,7 +29,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo llvm-cov --locked --fail-under-lines 96
 ```
 
-The tests also need `python3`, 3.11 or later, and `openssl`, 3.0 or later: a program in another language checks our signatures.
+The tests also need `python3`, 3.11 or later, `openssl`, 3.0 or later, and `age`, 1.3 or later: programs in another language check our signatures and our seals.
 
 ## What never goes in this repository
 

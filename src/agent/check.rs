@@ -6,26 +6,27 @@ use a2a::Task;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-/// Checks every message in what the server returned: one task, or a list.
-pub fn check(list: &KeyList, input: &str) -> Result<(Value, usize), String> {
+/// The tasks in what the server returned: one task, or a list.
+pub fn read_tasks(input: &str) -> Result<Vec<Task>, String> {
     let not = "this is not a task or a list of tasks";
     let wrong = |e: serde_json::Error| format!("{not}: {e}");
     once(input.as_bytes()).map_err(|e| format!("{not}: {e}"))?;
     let input: Value = serde_json::from_str(input).map_err(wrong)?;
-    let tasks: Vec<Task> = match (input.get("tasks"), input.get("task")) {
-        (Some(tasks), _) => serde_json::from_value(tasks.clone()).map_err(wrong)?,
-        (None, one) => vec![serde_json::from_value(one.unwrap_or(&input).clone()).map_err(wrong)?],
-    };
+    match (input.get("tasks"), input.get("task")) {
+        (Some(tasks), _) => serde_json::from_value(tasks.clone()).map_err(wrong),
+        (None, one) => serde_json::from_value(one.unwrap_or(&input).clone())
+            .map(|task| vec![task])
+            .map_err(wrong),
+    }
+}
+
+/// Checks every message of these tasks, with one row for each.
+pub fn check(list: &KeyList, tasks: &[Task]) -> Vec<Value> {
     let mut seen = HashSet::new();
-    let rows: Vec<Value> = tasks
+    tasks
         .iter()
         .flat_map(|task| check_task(list, task, &mut seen))
-        .collect();
-    let failed = rows
-        .iter()
-        .filter(|r| r["signature"] == Shown::Failed.word())
-        .count();
-    Ok((rows.into(), failed))
+        .collect()
 }
 
 /// What the sender signed. Instead of digests, it names the earlier messages.

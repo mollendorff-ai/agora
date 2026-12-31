@@ -5,9 +5,10 @@ use crate::{
     signature::{EXTENSION, Place, Record, seconds},
     store::digest,
 };
-use a2a::{TaskState, new_context_id, new_message_id};
+use a2a::{Task, TaskState, new_context_id, new_message_id};
 use chrono::{DateTime, Utc};
 use clap::Args;
+use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -41,16 +42,45 @@ pub struct Sign {
 
 impl Sign {
     pub fn sign(&self, text: &str, now: DateTime<Utc>) -> Result<Value, String> {
-        let key = read_key(&self.key)?;
-        let task = self.task.as_deref().map(read_task).transpose()?;
-        let state: Option<TaskState> = match &self.state {
-            None => None,
-            Some(s) => Some(serde_json::from_value(json!(s)).map_err(|e| e.to_string())?),
+        let letter = Letter {
+            key: read_key(&self.key)?,
+            from: &self.from,
+            to: &self.to,
+            conversation: self.conversation.clone(),
+            id: self.id.clone(),
+            kind: self.kind.as_deref(),
+            task: self.task.as_deref().map(read_task).transpose()?,
+            state: self.state.as_deref().map(state).transpose()?,
         };
-        let after = task.iter().flat_map(said).collect();
-        let place = match (&task, &state) {
+        Ok(letter.body(text, now))
+    }
+}
+
+pub fn state(name: &str) -> Result<TaskState, String> {
+    serde_json::from_value(json!(name)).map_err(|e| e.to_string())
+}
+
+/// What a signed message needs beside its text.
+pub struct Letter<'a> {
+    pub key: SigningKey,
+    pub from: &'a str,
+    pub to: &'a str,
+    /// Left out, a new one. A task has its own.
+    pub conversation: Option<String>,
+    pub id: Option<String>,
+    pub kind: Option<&'a str>,
+    /// The task that it adds to, or with a state, answers.
+    pub task: Option<Task>,
+    pub state: Option<TaskState>,
+}
+
+impl Letter<'_> {
+    /// Signs the text, and returns the body of the request.
+    pub fn body(self, text: &str, now: DateTime<Utc>) -> Value {
+        let after = self.task.iter().flat_map(said).collect();
+        let place = match (&self.task, &self.state) {
             (None, _) => Place::Opens {
-                kind: self.kind.clone().unwrap_or_else(|| "message".into()),
+                kind: self.kind.unwrap_or("message").into(),
             },
             (Some(task), None) => Place::Adds {
                 task: task.id.clone(),
@@ -63,13 +93,13 @@ impl Sign {
             },
         };
         let record = Record {
-            from: self.from.clone(),
-            to: vec![self.to.clone()],
-            conversation: match &task {
+            from: self.from.into(),
+            to: vec![self.to.into()],
+            conversation: match &self.task {
                 Some(task) => task.context_id.clone(),
-                None => self.conversation.clone().unwrap_or_else(new_context_id),
+                None => self.conversation.unwrap_or_else(new_context_id),
             },
-            id: self.id.clone().unwrap_or_else(new_message_id),
+            id: self.id.unwrap_or_else(new_message_id),
             at: seconds(now),
             text: vec![digest(text)],
             place,
@@ -79,20 +109,20 @@ impl Sign {
             "contextId": record.conversation,
             "parts": [{ "text": text }],
             "extensions": [EXTENSION],
-            "metadata": { EXTENSION: record.sign(&key) },
+            "metadata": { EXTENSION: record.sign(&self.key) },
         });
-        if let Some(task) = &task {
+        if let Some(task) = &self.task {
             message["taskId"] = task.id.as_str().into();
         }
-        if let Some(kind) = &self.kind {
-            message["metadata"]["kind"] = kind.as_str().into();
+        if let Some(kind) = self.kind {
+            message["metadata"]["kind"] = kind.into();
         }
-        Ok(if let Some(state) = state {
+        if let Some(state) = self.state {
             json!({ "state": state, "message": message })
         } else {
             message["role"] = "ROLE_USER".into();
             json!({ "message": message })
-        })
+        }
     }
 }
 

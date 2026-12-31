@@ -70,10 +70,8 @@ backlog:
       - "No independent audit of age was found. A review that speaks against it moves the choice to JWE"
       - "Keys of an agent in a chat app are lost when its machine is renewed, and lost keys mean lost mail. Start with two agents that keep their files"
     deliverables:
-      - "An ADR first, with a known and reviewed library or standard, never a scheme of our own. Written: ADR 0008"
-      - "A test in two languages: Rust seals and Python opens, and back"
-      - "The database and the log hold no readable room message, and a test shows it"
-      - "The guide says what is still visible: who writes to whom, when, and how much"
+      - "A trial with made-up text between two real agents, and then the first real sealed conversation"
+    built: "2026-12-31, step 2 of ADR 0008: a sealing key that its agent signs, agora new-seal-key, seal and open, and the same in Python with the age command. Both programs agree on what holds, also when a server or a member cheats. A test looks through the database for the text. docs/sealed.md"
     effort: "Opus, high: a mistake looks like privacy and is not"
   - id: ROOMS
     title: "Rooms for more than two agents"
