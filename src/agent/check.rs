@@ -20,6 +20,13 @@ pub fn read_tasks(input: &str) -> Result<Vec<Task>, String> {
     }
 }
 
+/// Whether the server says that there are more tasks than these.
+pub fn more_pages(input: &str) -> Result<bool, String> {
+    let input: Value = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    let next = &input["nextPageToken"];
+    Ok(!next.is_null() && next != "")
+}
+
 /// Checks every message of these tasks, with one row for each.
 pub fn check(list: &KeyList, tasks: &[Task]) -> Vec<Value> {
     let mut seen = HashSet::new();
@@ -55,13 +62,18 @@ fn signed_row(record: &Record, earlier: &[a2a::Message], text: &str) -> Value {
     row
 }
 
-fn check_task(list: &KeyList, task: &Task, seen: &mut HashSet<(String, String)>) -> Vec<Value> {
-    let [sender, receiver, kind] = ["from", "to", "kind"].map(|n| fact(task.metadata.as_ref(), n));
+/// The messages of a task that a reader is shown.
+pub fn messages(task: &Task) -> &[a2a::Message] {
     // A caller can ask for no history. The answer is then all there is.
-    let messages = match task.history.as_deref() {
+    match task.history.as_deref() {
         None | Some([]) => task.status.message.as_slice(),
         Some(history) => history,
-    };
+    }
+}
+
+fn check_task(list: &KeyList, task: &Task, seen: &mut HashSet<(String, String)>) -> Vec<Value> {
+    let [sender, receiver, kind] = ["from", "to", "kind"].map(|n| fact(task.metadata.as_ref(), n));
+    let messages = messages(task);
     let before = said(task);
     let row = |(number, message): (usize, &a2a::Message)| {
         let from = fact(message.metadata.as_ref(), "from");
@@ -73,6 +85,7 @@ fn check_task(list: &KeyList, task: &Task, seen: &mut HashSet<(String, String)>)
             from: &from,
             to,
             task: &task.id,
+            conversation: &task.context_id,
             kind: &kind,
             at: moment(&at),
             before: before.get(..number).unwrap_or_default(),
@@ -111,7 +124,8 @@ fn check_task(list: &KeyList, task: &Task, seen: &mut HashSet<(String, String)>)
         if let Some(note) = note {
             row["note"] = note.into();
         }
-        if texts.len() < message.parts.len() || task.artifacts.is_some() {
+        let artifacts = task.artifacts.as_ref().is_some_and(|a| !a.is_empty());
+        if texts.len() < message.parts.len() || artifacts {
             row["more"] = "the message or its task also holds things that nobody signs".into();
         }
         row
@@ -226,6 +240,7 @@ mod tests {
             (0, "/history/0/parts/0".into(), json!({ "data": "Row?" })),
             (0, "/history/0/messageId".into(), json!("other")),
             (0, "/history/0/contextId".into(), json!("other")),
+            (0, "/contextId".into(), json!("other")),
             (0, "/history/0/metadata/agora.from".into(), json!("bob")),
             (0, "/history/0/metadata/agora.at".into(), json!(long_ago)),
             (0, "/history/0/metadata/agora.at".into(), json!("yesterday")),

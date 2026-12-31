@@ -101,11 +101,15 @@ def never(name):
 
 
 def parse(text):
-    """JSON with no field there twice, and no NaN or Infinity, which JSON has not."""
+    """JSON with no field there twice, no NaN or Infinity, which JSON has not, and no half letters."""
     try:
-        return json.loads(text, object_pairs_hook=once, parse_constant=never)
+        value = json.loads(text, object_pairs_hook=once, parse_constant=never)
+        json.dumps(value, ensure_ascii=False).encode()
     except RecursionError as error:
         raise Wrong("too deep to read") from error
+    except UnicodeEncodeError as error:
+        raise Wrong("half a letter, which no text can hold") from error
+    return value
 
 
 def read(text):
@@ -121,7 +125,9 @@ def once(pairs):
 
 def fields(value, required, optional=()):
     need(isinstance(value, dict), "not an object")
-    need(set(required) <= set(value) <= {*required, *optional}, f"wrong fields: {sorted(value)}")
+    # What stands there instead is not repeated: a reader could take it for ours.
+    right = set(required) <= set(value) <= {*required, *optional}
+    need(right, f"wrong fields. The right ones: {', '.join((*required, *optional))}")
     return value
 
 
@@ -251,21 +257,26 @@ def opened(jws, typ):
     return header["kid"], read(parts[1])
 
 
-def good_reader(text):
-    """A key that `age` seals for: `age1pq1` and Bech32 (BIP 173) of ML-KEM-768 and X25519."""
-    letters, start = "qpzry9x8gf2tvdw0s3jn54khce6mua7l", "age1pq"
-    need(isinstance(text, str) and re.fullmatch(f"{start}1[{letters}]{{6,}}", text), "not a key to seal for")
+def bech32(start, text, what):
+    """The bytes in Bech32 (BIP 173), in lower case."""
+    letters = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+    need(isinstance(text, str) and re.fullmatch(f"{start}1[{letters}]{{6,}}", text), f"not {what}")
     data = [letters.index(c) for c in text[len(start) + 1 :]]
     check = 1
     for value in [*(ord(c) >> 5 for c in start), 0, *(ord(c) & 31 for c in start), *data]:
         top, check = check >> 25, (check & 0x1FFFFFF) << 5 ^ value
         for bit, part in enumerate((0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)):
             check ^= part if top >> bit & 1 else 0
-    need(check == 1, "a key to seal for with a slip in it")
+    need(check == 1, f"{what} with a slip in it")
     bits = "".join(f"{value:05b}" for value in data[:-6])
     whole = len(bits) // 8 * 8
-    need(len(bits) - whole < 5 and "1" not in bits[whole:], "not a key to seal for in its one form")
-    raw = int(bits[:whole] or "0", 2).to_bytes(whole // 8)
+    need(len(bits) - whole < 5 and "1" not in bits[whole:], f"not {what} in its one form")
+    return int(bits[:whole] or "0", 2).to_bytes(whole // 8)
+
+
+def good_reader(text):
+    """A key that `age` seals for: `age1pq1` and the public keys of ML-KEM-768 and X25519."""
+    raw = bech32("age1pq", text, "a key to seal for")
     need(len(raw) == 1184 + 32, "a key to seal for has 1216 bytes")
     lattice = int.from_bytes(raw[:1152], "little")
     need(all(lattice >> 12 * n & 0xFFF < 3329 for n in range(768)), "not a key to seal for: ML-KEM")
@@ -292,6 +303,7 @@ def check_sealing(agents, sealing):
             start = time(key["from"])
             need("until" not in key or start < time(key["until"]), "it ends before it starts")
             need(not before or before.get("until"), "the sealing key before it needs an end")
+            need(not before or time(before["until"]) <= start, "it starts before the one before it ends")
             need(isinstance(key["signed"], str), "its agent signs it")
             by, said = opened(key["signed"], "agora-sealing-key")
             fields(said, ("agent", "key", "from"))
@@ -346,6 +358,15 @@ def fact(thing, name):
     return (thing.get("metadata") or {}).get(f"agora.{name}", "")
 
 
+def news(agent, key, at):
+    """For a week, what to know about a key that nothing vouches for."""
+    since = time(key["from"])
+    if not key.get("fresh") or at - since >= timedelta(days=7):
+        return ""
+    day = since.astimezone(UTC).date()
+    return f"the key of {agent} is new since {day}, and no older key vouches for it"
+
+
 def may_follow(signed, now, last):
     if not last:
         return signed not in FINAL
@@ -377,7 +398,7 @@ def check(agents, task, message, before, whole, last):
     need(record["to"] == [opener if answer else receiver], "another receiver")
     named = (record["conversation"], record["id"], *record["to"])
     need(all(isinstance(name, str) for name in named), "a name that is not text")
-    need(record["conversation"] == message.get("contextId"), "another conversation")
+    need(record["conversation"] == message.get("contextId") == task["contextId"], "another conversation")
     need(record["id"] == message["messageId"], "another message id")
     need(all(map(is_text, message["parts"])), "something that is not text")
     digests = [digest(p["text"]) for p in message["parts"]]
@@ -409,10 +430,8 @@ def check(agents, task, message, before, whole, last):
         need(not whole or not missing, "messages that its sender had read are not here")
         if missing:
             notes = [f"earlier messages that are not shown here: {missing}"]
-    if key.get("fresh") and signed - since < timedelta(days=7):
-        day = since.astimezone(UTC).date()
-        notes.append(f"the key of {sender} is new since {day}, and no older key vouches for it")
-    return "signed", "; ".join(notes), record
+    notes.append(news(sender, key, signed))
+    return "signed", "; ".join(filter(None, notes)), record
 
 
 def unused(agents, message):
@@ -464,7 +483,7 @@ def from_door(thread, number):
     if more.get("place") == "answers":
         sides.reverse()
     facts = {"agora.from": sides[0], "agora.to": sides[1], "agora.kind": more.get("kind")}
-    task = {"id": shown["task"], "status": {"state": more.get("state")}, "metadata": facts}
+    task = {"id": shown["task"], "contextId": more.get("conversation"), "status": {"state": more.get("state")}, "metadata": facts}
     message = {
         "messageId": shown["id"],
         "contextId": more.get("conversation"),

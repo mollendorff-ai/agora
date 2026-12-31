@@ -659,6 +659,7 @@ impl Core {
             from,
             to,
             task: &t.id,
+            conversation: &t.context,
             kind: &t.kind,
             at: DateTime::from_timestamp_millis(self.store.now()),
             before: &before,

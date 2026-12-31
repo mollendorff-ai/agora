@@ -86,6 +86,10 @@ impl SealingKey {
         if before.is_some_and(|b| b.until.is_none()) {
             return Err("the key before it needs an end".into());
         }
+        // So the last one that counts is always the newest one.
+        if before.is_some_and(|b| b.until > Some(self.from)) {
+            return Err("it starts before the key before it ends".into());
+        }
         let (kid, said): (_, Mine) = opened(&self.signed, SEALING_KEY)?;
         let want = Mine {
             agent: agent.into(),
@@ -98,6 +102,12 @@ impl SealingKey {
         } else {
             Err("its agent did not sign this entry".into())
         }
+    }
+
+    /// The key that signed this one.
+    pub fn signer(&self) -> Result<String, String> {
+        let (signer, _): (_, Mine) = opened(&self.signed, SEALING_KEY)?;
+        Ok(signer)
     }
 
     fn reader(&self) -> Result<Recipient, String> {
@@ -150,12 +160,19 @@ pub fn seal(inside: &Inside, readers: &[&SealingKey]) -> Result<String, String> 
         .iter()
         .map(|k| k.reader())
         .collect::<Result<_, _>>()?;
-    let text = serde_json::to_vec(inside).map_err(|e| e.to_string())?;
+    seal_text(
+        &serde_json::to_vec(inside).map_err(|e| e.to_string())?,
+        &readers,
+    )
+}
+
+/// Seals any text at all.
+pub fn seal_text(text: &[u8], readers: &[Recipient]) -> Result<String, String> {
     let sealed = || -> std::io::Result<String> {
         let age = Encryptor::with_recipients(readers.iter().map(|r| r as _))
             .map_err(std::io::Error::other)?;
         let mut out = age.wrap_output(Vec::new())?;
-        out.write_all(&text)?;
+        out.write_all(text)?;
         armor(&out.finish()?)
     };
     sealed().map_err(|e| e.to_string())
@@ -186,11 +203,14 @@ pub fn open(sealed: &str, keys: &[Identity], readers: usize) -> Result<Inside, S
         .map_err(|_| "none of your keys opens it")?
         .read_to_end(&mut text)
         .map_err(|e| format!("it was changed: {e}"))?;
-    exact(&text).map_err(|e| format!("what is inside: {e}"))
+    // The library's own reason is left out: it repeats what someone wrote inside.
+    exact(&text).map_err(|_| "what is inside is not in its one form".into())
 }
 
-/// How many readers the header names. It does not say who they are. `age` may
-/// add a line that is for nobody, whose name ends in `-grease`.
+/// How many readers the header names. It does not say who they are. `age` adds
+/// a line whose kind ends in `-grease`, and that says it is for nobody. Nobody
+/// can check that: whoever sealed it could hide one more reader there, as they
+/// could also just show the text.
 fn for_how_many(file: &[u8]) -> Option<usize> {
     let end = file.windows(4).position(|w| w == b"\n---")?;
     let header = std::str::from_utf8(&file[..end]).ok()?;

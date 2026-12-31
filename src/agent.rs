@@ -75,8 +75,9 @@ pub enum Own {
     },
 }
 
-/// What a command prints, and how many signatures failed.
-type Printed = Result<(String, usize), String>;
+/// What a command prints, how many messages failed, and what else to tell
+/// whoever runs it.
+type Printed = Result<(String, usize, Vec<String>), String>;
 
 impl Own {
     pub fn run(
@@ -85,7 +86,8 @@ impl Own {
         now: DateTime<Utc>,
     ) -> Printed {
         let input = || input().map_err(|e| format!("standard input: {e}"));
-        let one = |out: Value| Ok((format!("{out:#}"), 0));
+        let one = |out: Value| Ok((format!("{out:#}"), 0, vec![]));
+        let mut notes = vec![];
         let rows = match self {
             Self::NewKey { agent, file, old } => {
                 return one(new_key(agent, file, old.as_deref(), now)?);
@@ -94,18 +96,26 @@ impl Own {
                 return one(seal::new_key(agent, key, file, now)?);
             }
             Self::Sign(args) => return one(args.sign(&input()?, now)?),
-            Self::Seal(args) => return one(args.seal(&input()?, now)?),
+            Self::Seal(args) => {
+                let (body, news) = args.seal(&input()?, now)?;
+                return Ok((format!("{body:#}"), 0, news.into_iter().collect()));
+            }
             Self::Check { key_list } => {
                 let list = KeyList::load(key_list)?;
                 check::check(&list, &check::read_tasks(&input()?)?)
             }
             Self::Open { seal_key, key_list } => {
                 let (list, keys) = (KeyList::load(key_list)?, seal::read_keys(seal_key)?);
-                seal::open(&list, &keys, &check::read_tasks(&input()?)?)
+                let input = input()?;
+                let tasks = check::read_tasks(&input)?;
+                if check::more_pages(&input)? {
+                    notes.push(seal::NOT_ALL.into());
+                }
+                seal::open(&list, &keys, &tasks)
             }
         };
         let failed = rows.iter().filter(|row| failed(row)).count();
-        Ok((format!("{:#}", Value::from(rows)), failed))
+        Ok((format!("{:#}", Value::from(rows)), failed, notes))
     }
 }
 
@@ -365,7 +375,7 @@ pub mod tests {
         pub fn words(&self, tasks: &Value) -> Vec<String> {
             let (input, list) = (tasks.to_string(), self.list());
             let line = format!("check --key-list {}", list.display());
-            let (rows, failed) = run(&line, &input, Utc::now()).unwrap();
+            let (rows, failed, _) = run(&line, &input, Utc::now()).unwrap();
             let rows: Vec<Value> = serde_json::from_str(&rows).unwrap();
             let words: Vec<String> = rows
                 .iter()

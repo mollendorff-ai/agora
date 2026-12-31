@@ -150,8 +150,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
 /// is an error, after everything was printed.
 fn run_own(own: &agent::Own) -> Result<(), Box<dyn Error>> {
     let input = || std::io::read_to_string(std::io::stdin());
-    let (out, failed) = own.run(input, chrono::Utc::now())?;
+    let (out, failed, notes) = own.run(input, chrono::Utc::now())?;
     println!("{out}");
+    for note in notes {
+        eprintln!("agora: note: {note}");
+    }
     if failed > 0 {
         return Err(format!("messages that do not hold: {failed}").into());
     }

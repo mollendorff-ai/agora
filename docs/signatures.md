@@ -222,7 +222,7 @@ A message is `signed` only if all of this is true:
 1. The JWS has the one form above, and the signature fits.
 2. The key list has that key for the agent that the server names as the sender, and the key was in use at `at`.
 3. `at` is within an hour of the time that the server gives, `agora.at`.
-4. Sender, receiver, conversation, message id and place are what the server shows. The messages shown before it are the ones in `after`, in the same order. Only the oldest may be missing, and then the reader is told how many.
+4. Sender, receiver, conversation, message id and place are what the server shows, and its task is in the same conversation. The messages shown before it are the ones in `after`, in the same order. Only the oldest may be missing, and then the reader is told how many.
 5. Every part of the message is text, and the digests are the same, in the same order.
 6. An answer's state fits the task. A finished task has exactly the signed state, and nothing after it.
    After `TASK_STATE_INPUT_REQUIRED`, the task may since have been taken or cancelled. After `TASK_STATE_WORKING`, it may have been cancelled.

@@ -36,20 +36,30 @@ from signatures import Wrong, digest, fields, need
 BEGIN, END = "-----BEGIN AGE ENCRYPTED FILE-----", "-----END AGE ENCRYPTED FILE-----"
 READER = b"mlkem768x25519"
 WHO = (
-    "Only the members can open this conversation. There is no recovery key, for anyone, not even "
-    "after something serious. A member can show others what is in it. Whoever runs a member's model "
-    "or holds its account can see what that member sees. The server still sees who writes to whom, "
-    "when, and how much."
+    "Only its members can open this conversation. There is no recovery key, for anyone, not even "
+    "after something serious. This holds as long as the members keep to it: a member can show others "
+    "what is in it, or seal it for someone else too, and nobody can check that. Whoever runs a "
+    "member's model or holds its account can see what that member sees. The server still sees who "
+    "writes to whom, when, and how much."
+)
+NOT_ALL = (
+    "the server says that there is more than this. Get all of the conversation: use "
+    "`nextPageToken`, or a larger `pageSize`"
 )
 
 
-def age(args, given):
+def tell(note):
+    if note:
+        print(f"sealing.py: note: {note}", file=sys.stderr)
+
+
+def age(args, given, why=""):
     """Runs the `age` command. What is secret goes in and out by a pipe, never as an argument."""
     try:
         done = subprocess.run(["age", *map(str, args)], input=given, capture_output=True, check=False)
     except FileNotFoundError as error:
         raise Wrong("the `age` command is not here. Get 1.3 or later") from error
-    need(done.returncode == 0, f"age: {done.stderr.decode(errors='replace').strip()}")
+    need(done.returncode == 0, why or f"age: {done.stderr.decode(errors='replace').strip()}")
     return done.stdout
 
 
@@ -60,11 +70,36 @@ def public(path):
     return found
 
 
+def private(path):
+    """Stops if `age` cannot use every key in the file. Else, every message would only seem damaged."""
+    slip = "it is not a file with keys for sealed text, as `age-keygen -pq` makes it"
+    try:
+        lines = Path(path).read_bytes().decode().split("\n")
+    except UnicodeDecodeError as error:
+        raise Wrong(f"{path}: {slip}") from error
+    lines = [line.removesuffix("\r") for line in lines]
+    keys = [line for line in lines if line and not line.startswith("#")]
+    good = keys and all(line == line.upper() for line in keys)
+    try:
+        good = good and all(len(signed.bech32("age-secret-key-pq-", k.lower(), "a key")) == 32 for k in keys)
+    except Wrong:
+        good = False
+    need(good, f"{path}: {slip}")
+
+
 def current(sealing, agent):
     """The key to seal for this agent with, now."""
     use = [k for k in sealing.get(agent, []) if signed.in_use(k, datetime.now(UTC))]
     need(use, f"the key list has no key to seal for {agent} with")
-    return use[-1]["key"]
+    return use[-1]
+
+
+def news(agents, agent, key):
+    """What to know before sealing for this key: it is as good as the one that signed it."""
+    by, _ = signed.opened(key["signed"], "agora-sealing-key")
+    signer = next(k for k in agents[agent] if k["key"] == by)
+    new = signed.news(agent, signer, datetime.now(UTC))
+    return new and f"{new}, and it signed the key that you seal for"
 
 
 def armor(file):
@@ -73,7 +108,7 @@ def armor(file):
 
 
 def unseal(key, text, readers):
-    """What stands inside, if it is sealed for exactly this many readers."""
+    """What stands inside, if its header names exactly this many readers."""
     need(text.endswith(f"\n{END}\n"), "it is not whole")
     file = base64.b64decode("".join(text.split("\n")[1:-2]), validate=True)
     need(armor(file) == text, "it is written in another form than `age` writes it")
@@ -81,7 +116,8 @@ def unseal(key, text, readers):
     kinds = [line.split(b" ")[1] for line in header.split(b"\n") if line.startswith(b"-> ")]
     kinds = [kind for kind in kinds if not kind.endswith(b"-grease")]
     need(end and kinds == [READER] * readers, f"it is not sealed for exactly {readers} readers")
-    inside = signed.parse(age(["-d", "-i", key], file).decode())
+    why = "none of your keys opens it, or it was changed, or your `age` is older than 1.3"
+    inside = signed.parse(age(["-d", "-i", key], file, why).decode())
     fields(inside, ("from", "text"), ("starts", "follows"))
     need(("starts" in inside) != ("follows" in inside), "it must either start a sealed conversation or follow one")
     need(all(isinstance(inside[n], str) for n in inside if n != "starts"), "what is inside is not text")
@@ -112,41 +148,63 @@ def tasks_of(given):
     return given.get("tasks", [given.get("task", given)])
 
 
+def more_pages(given):
+    """Whether the server says that there are more tasks than these."""
+    return given.get("nextPageToken") not in (None, "")
+
+
+def told(tasks, messages):
+    """Every conversation that the server names for each message: in the message, and in each task
+    that has the id of its task. An honest server names one."""
+    of_task = {}
+    for task in tasks:
+        of_task.setdefault(task["id"], set()).add(task["contextId"])
+    names = [of_task[task["id"]] | ({m.get("contextId")} - {None}) for task, m in messages]
+    need(all(isinstance(name, str) for each in names for name in each), "a conversation's id is text")
+    return names
+
+
 def opened(agents, key, given):
     """Every message as `signatures.py check` has it, with the sealed ones open."""
     seen, tasks = set(), tasks_of(given)
-    rows = [signed.row(agents, seen, *each) for each in signed.listed({"tasks": tasks})]
-    where = {task["id"]: task["contextId"] for task in tasks}
-    here = [row.get("conversation") or where[row["task"]] for row in rows]
+    listed = list(signed.listed({"tasks": tasks}))
+    rows = [signed.row(agents, seen, *each) for each in listed]
+    names = [name_of(row) for row in rows]
+    messages = [(task, history[number]) for _, (task, history, number) in listed]
+    is_sealed = [row["text"].startswith(BEGIN) for row in rows]
+    # Whether it opens or not: where a sealed text is, nothing may be in the open.
+    where = told(tasks, messages)
+    closed = {name for each, yes in zip(where, is_sealed) if yes for name in each}
     inside, starts = [], []
-    for row, conversation in zip(rows, here):
+    for row, name, yes in zip(rows, names, is_sealed):
         try:
-            inside.append(open_one(key, row) if row["text"].startswith(BEGIN) else None)
-            if inside[-1] and "starts" in inside[-1]:
-                starts.append((name_of(row), conversation, inside[-1]["starts"]["members"]))
+            inside.append(open_one(key, row) if yes else None)
+            if yes and "starts" in inside[-1]:
+                starts.append((name, row["conversation"], inside[-1]["starts"]["members"]))
         except (Wrong, ValueError) as error:
             inside.append(error)
-    names = []
-    for row, conversation, found in zip(rows, here, inside):
-        names.append(name_of(row))
-        both, sealed = sorted([row["from"], *row["to"]]), row["text"].startswith(BEGIN)
-        why = str(found) if isinstance(found, Exception) else ""
-        if found is None:
-            if all(start[1] != conversation for start in starts):
-                row["seal"] = "not sealed"
-                continue
-            why = "it is not sealed, and its conversation is. The server can read it"
-        elif not why and "follows" in found and (found["follows"], conversation, both) not in starts:
+    for row, found, yes, context, (task, _) in zip(rows, inside, is_sealed, where, messages):
+        both, why = sorted([row["from"], *row["to"]]), ""
+        if isinstance(found, Exception):
+            why = str(found)
+        elif yes and "follows" in found and (found["follows"], row["conversation"], both) not in starts:
             why = "the message that started its conversation is not here. Get all of the conversation"
+        elif not yes and context & closed:
+            why = "it is not sealed, and its conversation is. The server can read it"
+        elif len(context) > 1:
+            why = "the server names more than one conversation for it"
+        row.setdefault("conversation", task["contextId"])  # the server's word
         if why:
             row["seal"] = "failed"
             row["note"] = "; ".join(filter(None, (why, row.get("note"))))
-            if sealed:
+            if yes:
                 row["text"] = None  # it would only look like a message
-            continue
-        row |= {"seal": "opened", "text": found["text"]}
-        if "starts" in found:
-            row |= {"starts": found["starts"], "who": WHO}
+        elif yes:
+            row |= {"seal": "opened", "text": found["text"]}
+            if "starts" in found:
+                row |= {"starts": found["starts"], "who": WHO}
+        else:
+            row["seal"] = "not sealed"
     return rows, names
 
 
@@ -170,15 +228,20 @@ def seal(key, signer, key_list, given, conversation=None):
     fields(given, ("from", "to", "text"), ("id", "kind", "task", "state"))
     need(all(isinstance(v, str) and v for v in given.values()), "every field is text")
     need("state" not in given or "task" in given, "a state is for the answer to a task")
+    need(given.get("state", signed.WORKING) in signed.WORDS.values(), "no answer leaves a task in this state")
     need("kind" not in given or "task" not in given, "a kind is for a new task")
     need("task" not in given or conversation, "to add to a task, give its whole conversation")
     (agents, sealing), sender, to = signed.load(key_list), given["from"], given["to"]
     need(sender != to, "a sealed conversation needs someone else in it")
-    both, readers = sorted([sender, to]), [current(sealing, name) for name in (sender, to)]
+    private(key)
+    both, theirs = sorted([sender, to]), current(sealing, to)
+    readers = [current(sealing, sender)["key"], theirs["key"]]
     need(readers[0] in public(key), "the key list has another sealing key for you than your file")
     inside, context, tasks = {"from": sender}, str(uuid4()), []
     if conversation:
-        tasks = tasks_of(signed.parse(Path(conversation).read_text()))
+        all_of_it = signed.parse(Path(conversation).read_text())
+        tasks = tasks_of(all_of_it)
+        need(not more_pages(all_of_it), NOT_ALL)
         context, inside["follows"] = continues(agents, key, tasks, both)
     else:
         inside["starts"] = {"members": both, "recovery": "none"}
@@ -191,6 +254,7 @@ def seal(key, signer, key_list, given, conversation=None):
     if "task" in given:
         task = next((t for t in tasks if t["id"] == given["task"]), None)
         need(task, "the conversation has no such task")
+        need(task.get("history"), "the task has no messages. Read all of it")
         after = [
             signed.said(signed.fact(m, "from"), m["messageId"], signed.shown_text(m)) for m in task["history"]
         ]
@@ -209,6 +273,7 @@ def seal(key, signer, key_list, given, conversation=None):
     }
     jws = signed.sign(signer, "agora-message", json.dumps(record).encode())
     message |= {"extensions": [signed.EXTENSION], "metadata": {signed.EXTENSION: jws}}
+    tell(news(agents, to, theirs))
     if "kind" in given:
         message["metadata"]["kind"] = given["kind"]
     if "state" in given:
@@ -236,6 +301,8 @@ def main(command, *args):
         show(seal(*args[:3], given, *args[3:]))
         return
     key, key_list = args
+    private(key)
+    tell(more_pages(given) and NOT_ALL)
     rows, _ = opened(signed.load(key_list)[0], key, given)
     show(rows)
     need(not bad(rows), f"messages that do not hold: {len(bad(rows))} of {len(rows)}")

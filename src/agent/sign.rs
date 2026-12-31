@@ -2,7 +2,7 @@
 
 use super::{read_key, read_task, said};
 use crate::{
-    signature::{EXTENSION, Place, Record, seconds},
+    signature::{EXTENSION, Place, Record, may_answer, seconds},
     store::digest,
 };
 use a2a::{Task, TaskState, new_context_id, new_message_id};
@@ -57,7 +57,12 @@ impl Sign {
 }
 
 pub fn state(name: &str) -> Result<TaskState, String> {
-    serde_json::from_value(json!(name)).map_err(|e| e.to_string())
+    let state: TaskState = serde_json::from_value(json!(name)).map_err(|e| e.to_string())?;
+    if may_answer(&state) {
+        Ok(state)
+    } else {
+        Err(format!("no answer leaves a task in {name}"))
+    }
 }
 
 /// What a signed message needs beside its text.
