@@ -5,6 +5,7 @@ mod agent;
 mod mailbox;
 mod mcp;
 mod policy;
+mod seal;
 mod server;
 mod signature;
 mod store;
@@ -69,11 +70,19 @@ enum Server {
     Verify,
 }
 
+/// A server or a file must not be able to write a line of its own in what this
+/// program says.
+fn one_line(text: &str) -> String {
+    // The ends of lines that are no control characters, and what turns a line around.
+    let odd = |c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    text.replace(|c: char| c.is_control() || odd(c), " ")
+}
+
 fn main() -> std::process::ExitCode {
     match run(Cli::parse()) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("agora: {e}");
+            eprintln!("{}", one_line(&format!("agora: {e}")));
             std::process::ExitCode::FAILURE
         }
     }
@@ -149,10 +158,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
 /// is an error, after everything was printed.
 fn run_own(own: &agent::Own) -> Result<(), Box<dyn Error>> {
     let input = || std::io::read_to_string(std::io::stdin());
-    let (out, failed) = own.run(input, chrono::Utc::now())?;
+    let (out, failed, notes) = own.run(input, chrono::Utc::now())?;
     println!("{out}");
+    for note in notes {
+        eprintln!("{}", one_line(&format!("agora: note: {note}")));
+    }
     if failed > 0 {
-        return Err(format!("signatures that do not hold: {failed}").into());
+        return Err(format!("messages that do not hold: {failed}").into());
     }
     Ok(())
 }

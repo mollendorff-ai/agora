@@ -16,6 +16,9 @@ a2a-server = { package = "a2a-server-lf", version = "=0.6.1", default-features =
 rmcp = { version = "=3.17.0", default-features = false, features = ["macros", "server", "transport-streamable-http-server"] }
 # Signatures. Exact, because everything that is signed rests on it.
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "pem", "zeroize"] }
+# Sealed text. Exact for the same reason, and only its keys that also resist a
+# quantum computer: the older kind is left out.
+age = { version = "=0.13.0", default-features = false, features = ["armor"] }
 async-trait = "0.1"
 axum = "0.8"
 base64 = "0.23"

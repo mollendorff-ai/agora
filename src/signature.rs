@@ -4,7 +4,7 @@
 //!
 //! The format is on one page: `docs/signatures.md`.
 
-use crate::{policy::is_name, store::digest};
+use crate::{policy::is_name, seal::SealingKey, store::digest};
 use a2a::{Message, Part, TaskState};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Datelike, TimeDelta, Utc};
@@ -49,7 +49,7 @@ pub fn public(key: &SigningKey) -> String {
     URL_SAFE_NO_PAD.encode(key.verifying_key().as_bytes())
 }
 
-fn sign(key: &SigningKey, typ: &str, payload: &impl Serialize) -> String {
+pub fn sign(key: &SigningKey, typ: &str, payload: &impl Serialize) -> String {
     let encode = |bytes| URL_SAFE_NO_PAD.encode::<Vec<u8>>(bytes);
     let header = Header {
         alg: ALGORITHM.into(),
@@ -84,7 +84,7 @@ fn verifying(key: &str) -> Result<VerifyingKey, String> {
 /// Reads JSON that has the one right form: every object is written as an
 /// object, every time as `2027-01-01T12:00:00Z`, and nothing is said twice or
 /// left empty. Another program reads the same, so the two cannot disagree.
-fn exact<T: DeserializeOwned + Serialize>(json: &[u8]) -> Result<T, String> {
+pub fn exact<T: DeserializeOwned + Serialize>(json: &[u8]) -> Result<T, String> {
     once(json)?;
     let read: T = serde_json::from_slice(json).map_err(|e| e.to_string())?;
     let given: Value = serde_json::from_slice(json).map_err(|e| e.to_string())?;
@@ -103,13 +103,13 @@ pub fn moment(text: &str) -> Option<DateTime<Utc>> {
     (same && seconds(at) == at && (1..=9999).contains(&at.year())).then_some(at)
 }
 
-fn time<'de, D: Deserializer<'de>>(from: D) -> Result<DateTime<Utc>, D::Error> {
+pub fn time<'de, D: Deserializer<'de>>(from: D) -> Result<DateTime<Utc>, D::Error> {
     let text = String::deserialize(from)?;
     moment(&text).ok_or_else(|| D::Error::custom(format!("{text:?} is not a time in its one form")))
 }
 
 /// Like [`time`], for one that may be left out.
-fn some_time<'de, D: Deserializer<'de>>(from: D) -> Result<Option<DateTime<Utc>>, D::Error> {
+pub fn some_time<'de, D: Deserializer<'de>>(from: D) -> Result<Option<DateTime<Utc>>, D::Error> {
     time(from).map(Some)
 }
 
@@ -165,10 +165,13 @@ pub fn once(json: &[u8]) -> Result<(), String> {
 
 /// Checks the signature, and returns the key that made it and what it signs.
 /// The caller must still find that key in the key list.
-fn open<T: DeserializeOwned + Serialize>(jws: &str, typ: &str) -> Result<(String, T), String> {
+pub fn open<T: DeserializeOwned + Serialize>(jws: &str, typ: &str) -> Result<(String, T), String> {
     let (signed, signature) = jws.rsplit_once('.').ok_or("it is not a JWS")?;
     let (header, payload) = signed.split_once('.').ok_or("it is not a JWS")?;
-    let header: Header = exact(&decode(header)?).map_err(|e| format!("its header: {e}"))?;
+    // No reason of the library's: it repeats the signer's own words, and a reader
+    // could take them for ours.
+    let header: Header =
+        exact(&decode(header)?).map_err(|_| "its header is not in its one form")?;
     if header.alg != ALGORITHM {
         return Err(format!("it must use {ALGORITHM}"));
     }
@@ -180,7 +183,7 @@ fn open<T: DeserializeOwned + Serialize>(jws: &str, typ: &str) -> Result<(String
     verifying(&header.kid)?
         .verify_strict(signed.as_bytes(), &signature)
         .map_err(|_| "it was not made with the key that it names, or something was changed")?;
-    let payload = exact(&decode(payload)?).map_err(|e| format!("its record: {e}"))?;
+    let payload = exact(&decode(payload)?).map_err(|_| "its record is not in its one form")?;
     Ok((header.kid, payload))
 }
 
@@ -192,6 +195,9 @@ fn open<T: DeserializeOwned + Serialize>(jws: &str, typ: &str) -> Result<(String
 #[serde(deny_unknown_fields)]
 pub struct KeyList {
     agents: BTreeMap<String, Vec<Entry>>,
+    /// The keys to seal for, oldest first. Nobody needs one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    sealing: BTreeMap<String, Vec<SealingKey>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -248,8 +254,18 @@ impl Entry {
         }
     }
 
-    fn covers(&self, at: DateTime<Utc>) -> bool {
+    pub fn covers(&self, at: DateTime<Utc>) -> bool {
         self.from <= at && self.until.is_none_or(|until| at < until)
+    }
+
+    /// For a week, what to know about a key that nothing vouches for.
+    fn news(&self, agent: &str, at: DateTime<Utc>) -> Option<String> {
+        (self.fresh && at - self.from < FRESH).then(|| {
+            format!(
+                "the key of {agent} is new since {}, and no older key vouches for it",
+                self.from.format("%F")
+            )
+        })
     }
 
     fn check(&self, agent: &str, before: Option<&Self>) -> Result<(), String> {
@@ -305,7 +321,42 @@ impl KeyList {
                 before = Some(entry);
             }
         }
+        let mut seen = BTreeSet::new();
+        for (agent, keys) in &self.sealing {
+            let mut before = None;
+            for (number, key) in (1..).zip(keys) {
+                let wrong = |why| format!("sealing key {number} of {agent}: {why}");
+                key.check(agent, self.of_agent(agent), before)
+                    .map_err(wrong)?;
+                if !seen.insert(&key.key) {
+                    return Err(wrong("it is in the list twice".into()));
+                }
+                before = Some(key);
+            }
+        }
         Ok(())
+    }
+
+    /// The key to seal for this agent with, now.
+    pub fn sealing_key(&self, agent: &str, now: DateTime<Utc>) -> Result<&SealingKey, String> {
+        let keys = self.sealing.get(agent).into_iter().flatten();
+        keys.rev()
+            .find(|k| k.covers(now))
+            .ok_or_else(|| format!("the key list has no key to seal for {agent} with"))
+    }
+
+    /// What to know before sealing for this key: it is as good as the one that
+    /// signed it.
+    pub fn sealing_news(
+        &self,
+        agent: &str,
+        key: &SealingKey,
+        now: DateTime<Utc>,
+    ) -> Option<String> {
+        let signer = key.signer().ok()?;
+        let signer = self.of_agent(agent).iter().find(|k| k.key == signer)?;
+        let news = signer.news(agent, now)?;
+        Some(format!("{news}, and it signed the key that you seal for"))
     }
 
     #[cfg(test)]
@@ -313,6 +364,7 @@ impl KeyList {
         let agents = agents.into_iter().map(|(name, keys)| (name.into(), keys));
         Self {
             agents: agents.collect(),
+            ..Self::default()
         }
     }
 
@@ -424,12 +476,23 @@ fn carried(message: &Message) -> Result<Option<&str>, String> {
     }
 }
 
+/// Whether an answer can leave its task in this state. There are no others.
+pub fn may_answer(state: &TaskState) -> bool {
+    use TaskState::{Completed, Failed, InputRequired, Rejected, Working};
+    matches!(
+        state,
+        Working | InputRequired | Completed | Failed | Rejected
+    )
+}
+
 /// A message, and what the server says about it.
 pub struct Seen<'a> {
     pub message: &'a Message,
     pub from: &'a str,
     pub to: &'a str,
     pub task: &'a str,
+    /// The conversation that its task is in.
+    pub conversation: &'a str,
     pub kind: &'a str,
     /// When it reached the server, if it says so in the one form.
     pub at: Option<DateTime<Utc>>,
@@ -455,7 +518,9 @@ impl Seen<'_> {
         if record.to != [self.to] {
             return differs("receiver");
         }
-        if Some(&record.conversation) != self.message.context_id.as_ref() {
+        if Some(&record.conversation) != self.message.context_id.as_ref()
+            || record.conversation != self.conversation
+        {
             return differs("conversation");
         }
         if record.id != self.message.message_id {
@@ -503,12 +568,8 @@ impl Seen<'_> {
     /// `signed`. Taking and cancelling a task have no message, so nobody signs
     /// them, and they can come after an answer that did not finish it.
     fn may_follow(&self, signed: &TaskState) -> bool {
-        use TaskState::{Canceled, Completed, Failed, InputRequired, Rejected, Working};
-        // No answer leaves its task in another state than these.
-        if !matches!(
-            signed,
-            Working | InputRequired | Completed | Failed | Rejected
-        ) {
+        use TaskState::{Canceled, InputRequired, Working};
+        if !may_answer(signed) {
             return false;
         }
         if !self.last {
@@ -541,7 +602,7 @@ impl Seen<'_> {
     fn verify(&self, jws: &str, list: &KeyList) -> Result<(Record, Option<String>), String> {
         let (kid, record): (_, Record) = open(jws, MESSAGE)?;
         let Some(key) = list.of_agent(self.from).iter().find(|k| k.key == kid) else {
-            return Err(format!("the key list has no such key for {}", self.from));
+            return Err("the key list has no such key for its sender".into());
         };
         if !key.covers(record.at) {
             return Err("the key was not in use at that time".into());
@@ -551,14 +612,7 @@ impl Seen<'_> {
             return Err("it was signed at another time than the server says".into());
         }
         self.matches(&record)?;
-        let new = key.fresh && record.at - key.from < FRESH;
-        let new = new.then(|| {
-            format!(
-                "the key of {} is new since {}, and no older key vouches for it",
-                self.from,
-                key.from.format("%F")
-            )
-        });
+        let new = key.news(self.from, record.at);
         let missing = match &record.place {
             Place::Opens { .. } => 0,
             Place::Adds { after, .. } | Place::Answers { after, .. } => {
@@ -626,7 +680,10 @@ pub mod tests {
         no(&raw(&k, &header(ALGORITHM, HANDOVER, &k), "7"));
         no(&raw(&k, &header(ALGORITHM, MESSAGE, &key(2)), "7")); // another's name on it
         let more = header(ALGORITHM, MESSAGE, &k).replace('}', r#","crit":["x"]}"#);
-        assert!(no(&raw(&k, &more, "7")).contains("unknown field"));
+        assert_eq!(
+            no(&raw(&k, &more, "7")),
+            "its header is not in its one form"
+        );
         no(&raw(&k, &header(ALGORITHM, MESSAGE, &k), "seven"));
 
         let (signed, _) = good.rsplit_once('.').unwrap();
@@ -1037,10 +1094,13 @@ print(base64.urlsafe_b64encode(point + number.to_bytes(32, 'little')).decode().r
             (r#""text":"x""#, r#""text":"y","text":"x""#),
             ("true", "NaN"),
             ("true", "Infinity"),
+            ("true", "1e999"),
+            ("true", "\"\\ud800\""),
+            ("{\"tasks\"", "\u{feff}{\"tasks\""),
         ] {
             let twice = good.replace(from, to);
             let why = run(&line, &twice, at(1)).unwrap_err();
-            assert!(why.contains("twice") || from == "true", "{why}");
+            assert!(why.contains("twice") || !from.contains(':'), "{why}");
             python("check", &file, &twice).unwrap_err();
         }
     }
@@ -1116,6 +1176,7 @@ print(base64.urlsafe_b64encode(point + number.to_bytes(32, 'little')).decode().r
                 from: "bob",
                 to: "ann",
                 task: "t",
+                conversation: "c",
                 kind: "message",
                 at: Some(at(1)),
                 before: &[],

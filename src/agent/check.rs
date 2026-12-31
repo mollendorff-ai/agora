@@ -1,35 +1,64 @@
 //! Checking: what a reader may rely on, message by message.
 
-use super::{fact, said};
-use crate::signature::{KeyList, Record, Seen, Shown, moment, once};
+use super::{fact, said, so_far};
+use crate::signature::{KeyList, Place, Record, Seen, Shown, moment, once};
 use a2a::Task;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-/// Checks every message in what the server returned: one task, or a list.
-pub fn check(list: &KeyList, input: &str) -> Result<(Value, usize), String> {
+/// The tasks in what the server returned: one task, or a list.
+pub fn read_tasks(input: &str) -> Result<Vec<Task>, String> {
     let not = "this is not a task or a list of tasks";
     let wrong = |e: serde_json::Error| format!("{not}: {e}");
     once(input.as_bytes()).map_err(|e| format!("{not}: {e}"))?;
     let input: Value = serde_json::from_str(input).map_err(wrong)?;
-    let tasks: Vec<Task> = match (input.get("tasks"), input.get("task")) {
-        (Some(tasks), _) => serde_json::from_value(tasks.clone()).map_err(wrong)?,
-        (None, one) => vec![serde_json::from_value(one.unwrap_or(&input).clone()).map_err(wrong)?],
-    };
-    let mut seen = HashSet::new();
-    let rows: Vec<Value> = tasks
-        .iter()
-        .flat_map(|task| check_task(list, task, &mut seen))
-        .collect();
-    let failed = rows
-        .iter()
-        .filter(|r| r["signature"] == Shown::Failed.word())
-        .count();
-    Ok((rows.into(), failed))
+    // Another program could take another one of these, and show other words.
+    let itself = ["history", "status"];
+    let kinds = [
+        &["tasks"][..],
+        &["task"],
+        &itself,
+        &["messages"],
+        &["signature"],
+    ];
+    let is = |names: &&[&str]| names.iter().any(|name| input.get(name).is_some());
+    if kinds.into_iter().filter(is).count() > 1 {
+        return Err(format!("{not}: it is more than one of these"));
+    }
+    match (input.get("tasks"), input.get("task")) {
+        (Some(tasks), _) => serde_json::from_value(tasks.clone()).map_err(wrong),
+        (None, one) => serde_json::from_value(one.unwrap_or(&input).clone())
+            .map(|task| vec![task])
+            .map_err(wrong),
+    }
 }
 
-/// What the sender signed. Instead of digests, it names the earlier messages.
+/// Whether the server says that there are more tasks than these.
+pub fn more_pages(input: &str) -> Result<bool, String> {
+    let input: Value = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    let next = &input["nextPageToken"];
+    Ok(!next.is_null() && next != "")
+}
+
+/// Checks every message of these tasks, with one row for each.
+pub fn check(list: &KeyList, tasks: &[Task]) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    let mut rows = vec![];
+    for task in tasks {
+        // Each time, other messages could be missing.
+        let twice = tasks.iter().filter(|t| t.id == task.id).count() > 1;
+        rows.extend(check_task(list, task, twice, &mut seen));
+    }
+    rows
+}
+
+/// What the sender signed. Instead of digests, it names the earlier messages,
+/// and counts those that are not here.
 fn signed_row(record: &Record, earlier: &[a2a::Message], text: &str) -> Value {
+    let after = match &record.place {
+        Place::Opens { .. } => 0,
+        Place::Adds { after, .. } | Place::Answers { after, .. } => after.len(),
+    };
     let mut place = json!(record.place);
     for place in place
         .as_object_mut()
@@ -48,20 +77,39 @@ fn signed_row(record: &Record, earlier: &[a2a::Message], text: &str) -> Value {
         "text": text,
     });
     if !earlier.is_empty() {
-        let ids: Vec<&str> = earlier.iter().map(|m| m.message_id.as_str()).collect();
-        row["follows"] = json!(ids);
+        // An id is only the sender's own, so two senders can have the same.
+        let name = |m: &a2a::Message| {
+            let from = fact(m.metadata.as_ref(), "from");
+            json!({ "from": from, "id": m.message_id })
+        };
+        row["follows"] = earlier.iter().map(name).collect();
+    }
+    if after > earlier.len() {
+        row["missing"] = json!(after - earlier.len());
     }
     row
 }
 
-fn check_task(list: &KeyList, task: &Task, seen: &mut HashSet<(String, String)>) -> Vec<Value> {
-    let [sender, receiver, kind] = ["from", "to", "kind"].map(|n| fact(task.metadata.as_ref(), n));
+/// The messages of a task that a reader is shown.
+pub fn messages(task: &Task) -> &[a2a::Message] {
     // A caller can ask for no history. The answer is then all there is.
-    let messages = match task.history.as_deref() {
+    match task.history.as_deref() {
         None | Some([]) => task.status.message.as_slice(),
         Some(history) => history,
-    };
+    }
+}
+
+fn check_task(
+    list: &KeyList,
+    task: &Task,
+    twice: bool,
+    seen: &mut HashSet<(String, String)>,
+) -> Vec<Value> {
+    let [sender, receiver, kind] = ["from", "to", "kind"].map(|n| fact(task.metadata.as_ref(), n));
+    let messages = messages(task);
     let before = said(task);
+    let mut whole = false;
+    let mut failed = false;
     let row = |(number, message): (usize, &a2a::Message)| {
         let from = fact(message.metadata.as_ref(), "from");
         let answer = from != sender;
@@ -72,22 +120,30 @@ fn check_task(list: &KeyList, task: &Task, seen: &mut HashSet<(String, String)>)
             from: &from,
             to,
             task: &task.id,
+            conversation: &task.context_id,
             kind: &kind,
             at: moment(&at),
             before: before.get(..number).unwrap_or_default(),
-            whole: false, // whoever asked for it may have left out the start
+            whole, // whoever asked for it may have left out the start
             last: number + 1 == messages.len(),
             answer,
             state: &task.status.state,
         }
         .check(list);
         // Signed or not: an answer names what it follows by its id.
-        if !seen.insert((from.clone(), message.message_id.clone())) {
-            (shown, note) = (
-                Shown::Failed,
-                Some("the server shows this message twice".into()),
-            );
+        let known = !seen.insert((from.clone(), message.message_id.clone()));
+        if message.task_id.as_ref().is_some_and(|t| *t != task.id) {
+            let why = "the server names two tasks for it".into();
+            (shown, note) = (Shown::Failed, Some(why));
         }
+        if twice || known {
+            let what = if twice { "task" } else { "message" };
+            let why = format!("the server shows this {what} twice");
+            (shown, note) = (Shown::Failed, Some(why));
+        }
+        // After a signed start, nothing that came before can be missing.
+        let opens = |r: &Record| matches!(r.place, Place::Opens { .. });
+        whole |= shown == Shown::Signed && record.as_ref().is_some_and(opens);
         let texts: Vec<_> = message
             .parts
             .iter()
@@ -100,6 +156,7 @@ fn check_task(list: &KeyList, task: &Task, seen: &mut HashSet<(String, String)>)
             None => json!({
                 "from": from,
                 "to": [to],
+                "conversation": task.context_id,
                 "task": task.id,
                 "id": message.message_id,
                 "at": at,
@@ -107,10 +164,16 @@ fn check_task(list: &KeyList, task: &Task, seen: &mut HashSet<(String, String)>)
             }),
         };
         row["signature"] = shown.word().into();
+        failed |= shown == Shown::Failed;
+        // Nobody goes on after a message that failed.
+        if let Some(read) = before.get(..=number).filter(|_| !failed) {
+            row["read"] = json!(so_far(task, read));
+        }
         if let Some(note) = note {
             row["note"] = note.into();
         }
-        if texts.len() < message.parts.len() || task.artifacts.is_some() {
+        let artifacts = task.artifacts.as_ref().is_some_and(|a| !a.is_empty());
+        if texts.len() < message.parts.len() || artifacts {
             row["more"] = "the message or its task also holds things that nobody signs".into();
         }
         row
@@ -124,7 +187,7 @@ mod tests {
     use crate::{
         agent::{
             read_key,
-            tests::{Crew, DONE, json, python, run_python, theirs, words_of},
+            tests::{Crew, DONE, json, last_of, python, run_python, theirs, words_of},
         },
         mcp::tests::App,
         signature::{
@@ -225,6 +288,7 @@ mod tests {
             (0, "/history/0/parts/0".into(), json!({ "data": "Row?" })),
             (0, "/history/0/messageId".into(), json!("other")),
             (0, "/history/0/contextId".into(), json!("other")),
+            (0, "/contextId".into(), json!("other")),
             (0, "/history/0/metadata/agora.from".into(), json!("bob")),
             (0, "/history/0/metadata/agora.at".into(), json!(long_ago)),
             (0, "/history/0/metadata/agora.at".into(), json!("yesterday")),
@@ -266,6 +330,10 @@ mod tests {
 
         let mut moved = true_one.clone();
         moved["id"] = json!("another-task");
+        assert_eq!(crew.words(&moved), ["failed"; 4]); // its messages name the true one
+        for message in moved["history"].as_array_mut().unwrap() {
+            message["taskId"] = json!("another-task");
+        }
         let want = ["signed", "failed", "failed", "failed"];
         assert_eq!(crew.words(&moved), want);
         let mut twice = true_one.clone();
@@ -441,8 +509,18 @@ mod tests {
         let task = crew.answer(200, id, &back).await;
         assert_eq!(crew.words(&task), ["signed"; 2]);
         let read = json!({ "conversation": "c1" });
-        let done = json!({ "from": "bob", "task": id, "state": "done", "text": "Two." });
         let pages = [bob.ok("thread", read.clone()).await];
+        // Nobody goes on after a message that they were not shown whole.
+        let mut cut = pages[0].clone();
+        let number = |cut: &Value, n: usize| cut["messages"][n]["task"] == *id;
+        let first = (0..3).find(|n| number(&cut, *n)).unwrap();
+        cut["messages"][first]["more"] = json!(true);
+        for (n, row) in check(&cut).iter().enumerate() {
+            let read = row.get("read").is_some();
+            assert_eq!(read, !number(&cut, n), "{n} {row}");
+        }
+        let done =
+            json!({ "from": "bob", "after": last_of(&pages[0]), "state": "done", "text": "Two." });
         let done = crew.door("bob", &done, &[&pages[0]]).unwrap();
         bob.ok("answer", done).await;
         let thread = bob.ok("thread", read).await;
@@ -602,6 +680,11 @@ mod tests {
         let questions = [0, 1].map(|n| tasks["tasks"][n]["history"][0].clone());
         tasks["tasks"][0]["history"][0] = questions[1].clone();
         tasks["tasks"][1]["history"][0] = questions[0].clone();
+        let careless = ["failed", "unsigned", "failed"];
+        assert_eq!(crew.words(&tasks), [careless, careless].concat());
+        for number in 0..2 {
+            tasks["tasks"][number]["history"][0]["taskId"] = tasks["tasks"][number]["id"].clone();
+        }
         let bad = ["signed", "unsigned", "failed"];
         assert_eq!(crew.words(&tasks), [bad, bad].concat());
 
@@ -659,7 +742,7 @@ mod tests {
         assert_eq!(crew.words(&task), ["signed"; 3]);
         // The row names what he had read. Another text there, or another
         // sender with the same id, and it fails, whether that one is signed or not.
-        let ids = [0, 1].map(|n| task["history"][n]["messageId"].clone());
+        let ids = [0, 1].map(|n| json!({ "from": "ann", "id": task["history"][n]["messageId"] }));
         let line = format!("check --key-list {}", crew.list().display());
         assert_eq!(json(&line, &task.to_string())[2]["follows"], json!(ids));
         for (place, value) in [
@@ -725,6 +808,32 @@ mod tests {
         }
     }
 
+    /// Nothing can be missing before a signed start, whatever Bob signs.
+    #[tokio::test]
+    async fn a_member_cannot_make_up_a_gap() {
+        let crew = Crew::new().await;
+        let ask = crew.sign("ann", "bob", "--conversation c1", "Delete it?");
+        let mut task = crew.send(200, &ask).await["task"].clone();
+        let line = format!("{DONE} --id m9");
+        let done = crew.reply("bob", "ann", &task, &line, "Only the logs.");
+        task = crew.answer(200, task["id"].as_str().unwrap(), &done).await;
+        let first = serde_json::from_value(task["history"][0].clone()).unwrap();
+        let said = crate::signature::read("ann", &first);
+        for (after, word) in [
+            (json!([said]), "signed"),
+            (json!([digest("x"), said]), "failed"),
+        ] {
+            let record = json!({
+                "from": "bob", "to": ["ann"], "conversation": "c1", "id": "m9",
+                "at": seconds(Utc::now()), "text": [digest("Only the logs.")],
+                "place": { "answers": { "task": task["id"], "after": after, "state": "TASK_STATE_COMPLETED" } },
+            });
+            let jws = python("sign", &crew.dir.path().join("bob"), &record.to_string()).unwrap();
+            task["history"][1]["metadata"][EXTENSION] = json!(jws.trim());
+            assert_eq!(crew.words(&task), ["signed", word]);
+        }
+    }
+
     /// Two questions with one id: the answer would point at both.
     #[tokio::test]
     async fn one_id_stands_for_one_message() {
@@ -746,8 +855,25 @@ mod tests {
             if !signed {
                 plain(&mut shown["tasks"][other]["history"][0]);
             }
+            // The same task twice, and nobody knows which one is whole.
             let words = crew.words(&shown);
-            assert!(words.contains(&"failed".to_owned()), "{signed} {first}");
+            assert!(words.iter().all(|w| w == "failed"), "{signed} {first}");
+            // In two tasks: the first one stands, and the second does not.
+            shown["tasks"][1]["id"] = json!("another");
+            let one = shown["tasks"][other]["history"][0].clone();
+            shown["tasks"][other]["history"] = json!([one]);
+            let stands = if signed && !first {
+                "signed"
+            } else {
+                "unsigned"
+            };
+            assert_eq!(crew.words(&shown), [stands, "failed"]);
+            // One task twice, and its message once more in another.
+            let mut third = shown["tasks"][0].clone();
+            third["id"] = json!("third");
+            shown["tasks"][1]["id"] = shown["tasks"][0]["id"].clone();
+            shown["tasks"].as_array_mut().unwrap().push(third);
+            assert_eq!(crew.words(&shown), ["failed"; 3]);
         }
     }
 }

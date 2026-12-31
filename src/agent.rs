@@ -1,10 +1,11 @@
-//! What an agent runs on its own computer: make a key, sign, and check. None of
-//! it needs the server, its database or its policy.
+//! What an agent runs on its own computer: make keys, sign, seal, and
+//! check. None of it needs the server, its database or its policy.
 
 use crate::{
     mailbox::OWN,
     policy::is_name,
-    signature::{Entry, KeyList, read},
+    signature::{Entry, KeyList, Shown, read},
+    store::digest,
 };
 use a2a::Task;
 use chrono::{DateTime, Utc};
@@ -23,6 +24,7 @@ use std::{
 };
 
 mod check;
+mod seal;
 mod sign;
 
 #[derive(Subcommand)]
@@ -40,6 +42,31 @@ pub enum Own {
         #[arg(long)]
         old: Option<PathBuf>,
     },
+    /// Make a key that others seal text for, on your own computer. Prints its
+    /// entry for the crew's key list, signed with your key to sign with.
+    NewSealKey {
+        /// Your name.
+        #[arg(long)]
+        agent: String,
+        /// The file with your private key to sign with.
+        #[arg(long)]
+        key: PathBuf,
+        /// Where the private key goes. An existing file is never replaced.
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Seal the text on standard input for one agent and yourself, and sign it.
+    /// Prints the body of the request to send.
+    Seal(Box<seal::Seal>),
+    /// Open a sealed conversation, whole, on standard input. Checks its
+    /// signatures and its seals.
+    Open {
+        /// The file with your private key for sealed text.
+        #[arg(long)]
+        seal_key: PathBuf,
+        #[arg(long)]
+        key_list: PathBuf,
+    },
     /// Sign the text on standard input. Prints the body of the request to send.
     Sign(sign::Sign),
     /// Check the signatures of a task, or a list of tasks, on standard input.
@@ -49,8 +76,9 @@ pub enum Own {
     },
 }
 
-/// What a command prints, and how many signatures failed.
-type Printed = Result<(String, usize), String>;
+/// What a command prints, how many messages failed, and what else to tell
+/// whoever runs it.
+type Printed = Result<(String, usize, Vec<String>), String>;
 
 impl Own {
     pub fn run(
@@ -59,16 +87,57 @@ impl Own {
         now: DateTime<Utc>,
     ) -> Printed {
         let input = || input().map_err(|e| format!("standard input: {e}"));
-        let (out, failed) = match self {
-            Self::NewKey { agent, file, old } => (new_key(agent, file, old.as_deref(), now)?, 0),
-            Self::Sign(args) => (args.sign(&input()?, now)?, 0),
-            Self::Check { key_list } => check::check(&KeyList::load(key_list)?, &input()?)?,
+        let one = |out: Value| Ok((format!("{out:#}"), 0, vec![]));
+        let mut notes = vec![];
+        let rows = match self {
+            Self::NewKey { agent, file, old } => {
+                return one(new_key(agent, file, old.as_deref(), now)?);
+            }
+            Self::NewSealKey { agent, key, file } => {
+                return one(seal::new_key(agent, key, file, now)?);
+            }
+            Self::Sign(args) => return one(args.sign(&input()?, now)?),
+            Self::Seal(args) => {
+                let (body, news) = args.seal(&input()?, now)?;
+                return Ok((format!("{body:#}"), 0, news.into_iter().collect()));
+            }
+            Self::Check { key_list } => {
+                let list = KeyList::load(key_list)?;
+                check::check(&list, &check::read_tasks(&input()?)?)
+            }
+            Self::Open { seal_key, key_list } => {
+                let (list, keys) = (KeyList::load(key_list)?, seal::read_keys(seal_key)?);
+                let input = input()?;
+                let tasks = check::read_tasks(&input)?;
+                if check::more_pages(&input)? {
+                    notes.push(seal::NOT_ALL.into());
+                }
+                seal::open(&list, &keys, &tasks)
+            }
         };
-        Ok((format!("{out:#}"), failed))
+        let failed = rows.iter().filter(|row| failed(row)).count();
+        Ok((format!("{:#}", Value::from(rows)), failed, notes))
     }
 }
 
-fn read_key(path: &Path) -> Result<SigningKey, String> {
+/// Whether a row says that its message does not hold.
+fn failed(row: &Value) -> bool {
+    let word = Shown::Failed.word();
+    row["signature"] == word || row["seal"] == word
+}
+
+/// Writes a private key that only its owner can read, never over another file.
+fn write_key(file: &Path, key: &str) -> Result<(), String> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(file)
+        .and_then(|mut f| f.write_all(key.as_bytes()))
+        .map_err(|e| format!("{}: {e}", file.display()))
+}
+
+pub fn read_key(path: &Path) -> Result<SigningKey, String> {
     let wrong = |e: String| format!("{}: {e}", path.display());
     let pem = std::fs::read_to_string(path).map_err(|e| wrong(e.to_string()))?;
     // The library's own reason is left out: it can say too much about a key.
@@ -95,13 +164,7 @@ fn new_key(
     }
     .to_pkcs8_pem(LineEnding::LF)
     .map_err(|e| e.to_string())?;
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(file)
-        .and_then(|mut f| f.write_all(pem.as_bytes()))
-        .map_err(|e| format!("{}: {e}", file.display()))?;
+    write_key(file, &pem)?;
     Ok(json!(Entry::new(agent, &key, old.as_ref(), now)))
 }
 
@@ -111,16 +174,35 @@ fn fact(metadata: Option<&HashMap<String, Value>>, name: &str) -> String {
     value.and_then(Value::as_str).unwrap_or_default().to_owned()
 }
 
-fn read_task(path: &Path) -> Result<Task, String> {
+/// The task in this file, if it is what the reader had read.
+fn read_task(path: &Path, after: &str) -> Result<Task, String> {
     let wrong = |e: String| format!("{}: {e}", path.display());
     let text = std::fs::read_to_string(path).map_err(|e| wrong(e.to_string()))?;
-    let value: Value = serde_json::from_str(&text).map_err(|e| wrong(e.to_string()))?;
-    let task: Task = serde_json::from_value(value.get("task").unwrap_or(&value).clone())
-        .map_err(|e| wrong(format!("this is not a task: {e}")))?;
-    if task.history.as_ref().is_none_or(Vec::is_empty) {
-        return Err(wrong("the task has no messages. Read all of it".into()));
+    let mut tasks = check::read_tasks(&text).map_err(wrong)?;
+    go_on(&mut tasks, after).map_err(wrong)
+}
+
+/// Finds the task that someone adds to by what they had read in it, and by
+/// nothing else. A name could stand for other words the next time: the id of a
+/// task is the server's word, and so is the id of a message that nobody signed.
+fn go_on(tasks: &mut Vec<Task>, after: &str) -> Result<Task, String> {
+    let is = |task: &Task| so_far(task, &said(task)) == Some(after.into());
+    match (
+        tasks.iter().position(is),
+        tasks.iter().filter(|t| is(t)).count(),
+    ) {
+        (Some(number), 1) => Ok(tasks.remove(number)),
+        _ => Err("no task in it is what you had read. Something is new there, or was changed. Check it, read it again, and give the `read` of the last row of the task".into()),
     }
-    Ok(task)
+}
+
+/// What a reader has read in a task, in one digest: where it is, between whom,
+/// and every word. An answer takes nothing else from the server.
+fn so_far(task: &Task, said: &[String]) -> Option<String> {
+    let mut sides = ["from", "to"].map(|name| fact(task.metadata.as_ref(), name));
+    sides.sort();
+    let place = [&task.context_id, &task.id, &sides[0], &sides[1]].map(|name| digest(name));
+    (!said.is_empty()).then(|| digest(&[&place, said].concat().concat()))
 }
 
 /// What a reader of this task has read: a digest of each message.
@@ -159,8 +241,17 @@ pub mod tests {
     /// The checker in Python, which shares no code with this program: whether it
     /// was content, what it printed, and what it complained about.
     pub fn run_python(command: &str, files: &[&Path], input: &str) -> (bool, String, String) {
+        run_script("validation/signatures.py", command, files, input)
+    }
+
+    pub fn run_script(
+        script: &str,
+        command: &str,
+        files: &[&Path],
+        input: &str,
+    ) -> (bool, String, String) {
         let mut child = std::process::Command::new("python3")
-            .args(["validation/signatures.py", command])
+            .args([script, command])
             .args(files)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -195,6 +286,25 @@ pub mod tests {
         rows.iter().map(word).collect()
     }
 
+    /// All of a task that has been read, or of the last task in a thread, as
+    /// `read` in a row has it.
+    pub fn last_of(task: &Value) -> String {
+        let task = task.get("task").unwrap_or(task);
+        let Some(messages) = task["messages"].as_array() else {
+            let task = serde_json::from_value(task.clone()).unwrap();
+            return so_far(&task, &said(&task)).unwrap();
+        };
+        let last = &messages.last().unwrap()["task"];
+        let messages: Vec<&Value> = messages.iter().filter(|m| m["task"] == *last).collect();
+        let name = |name: &Value| digest(name.as_str().unwrap());
+        let mut sides = [&messages[0]["from"], &messages[0]["to"][0]];
+        sides.sort_by_key(|side| side.as_str());
+        let place = [&task["conversation"], last, sides[0], sides[1]].map(name);
+        let of = |m: &&Value| digest(&["from", "id", "text"].map(|n| name(&m[n])).concat());
+        let said: Vec<String> = messages.iter().map(of).collect();
+        digest(&[&place[..], &said].concat().concat())
+    }
+
     pub const DONE: &str = "--state TASK_STATE_COMPLETED";
 
     /// Ann and Bob, each with a key in a file, and a server with their key list.
@@ -207,6 +317,15 @@ pub mod tests {
 
     impl Crew {
         pub async fn new() -> Self {
+            Self::start(false).await
+        }
+
+        /// The same crew, and each also has a key for sealed text.
+        pub async fn sealed() -> Self {
+            Self::start(true).await
+        }
+
+        async fn start(sealed: bool) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let agents: Value = ["ann", "bob"]
                 .map(|name| {
@@ -220,9 +339,19 @@ pub mod tests {
                 .into_iter()
                 .collect();
             let list = dir.path().join("list");
-            std::fs::write(&list, json!({ "agents": agents }).to_string()).unwrap();
+            let mut keys = json!({ "agents": agents });
+            for name in ["ann", "bob"].into_iter().filter(|_| sealed) {
+                let file = dir.path().join(name).display().to_string();
+                let line = format!("new-seal-key --agent {name} --key {file} --file {file}.seal");
+                keys["sealing"][name] = json!([json(&line, "")]);
+            }
+            std::fs::write(&list, keys.to_string()).unwrap();
             let list = KeyList::load(&list).unwrap();
-            let f = start_with(&dir.path().join("db"), test_policy(), list).await;
+            let mut policy = test_policy();
+            if sealed {
+                policy.limits.message_bytes = 65_536; // a sealed text is long
+            }
+            let f = start_with(&dir.path().join("db"), policy, list).await;
             let (ann, bob) = (f.key("ann"), f.key("bob"));
             Self { dir, f, ann, bob }
         }
@@ -247,7 +376,9 @@ pub mod tests {
         pub fn reply(&self, from: &str, to: &str, task: &Value, more: &str, text: &str) -> Value {
             let file = self.dir.path().join("task");
             std::fs::write(&file, task.to_string()).unwrap();
-            self.sign(from, to, &format!("--task {} {more}", file.display()), text)
+            let after = last_of(task);
+            let line = format!("--task {} --after {after} {more}", file.display());
+            self.sign(from, to, &line, text)
         }
 
         /// What the program in Python gives for the door.
@@ -285,7 +416,7 @@ pub mod tests {
         pub fn words(&self, tasks: &Value) -> Vec<String> {
             let (input, list) = (tasks.to_string(), self.list());
             let line = format!("check --key-list {}", list.display());
-            let (rows, failed) = run(&line, &input, Utc::now()).unwrap();
+            let (rows, failed, _) = run(&line, &input, Utc::now()).unwrap();
             let rows: Vec<Value> = serde_json::from_str(&rows).unwrap();
             let words: Vec<String> = rows
                 .iter()
@@ -385,6 +516,30 @@ pub mod tests {
     }
 
     #[test]
+    fn a_file_is_one_thing_for_both_programs() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("list");
+        std::fs::write(&list, r#"{"agents":{}}"#).unwrap();
+        let check = format!("check --key-list {}", list.display());
+        // Two programs could each read another part of these.
+        for two in [
+            r#"{"tasks":[],"history":[]}"#,
+            r#"{"task":{},"tasks":[]}"#,
+            r#"{"messages":[],"task":{}}"#,
+            r#"{"messages":[],"tasks":[]}"#,
+            r#"{"signature":"signed","history":[]}"#,
+            r#"{"messages":[],"status":{}}"#,
+            r#"{"tasks":[],"status":{}}"#,
+        ] {
+            let ours = run(&check, two, Utc::now()).unwrap_err();
+            let theirs = python("check", &list, two).unwrap_err();
+            for why in [ours, theirs] {
+                assert!(why.contains("more than one of"), "{two} {why}");
+            }
+        }
+    }
+
+    #[test]
     fn mistakes_are_named() {
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name).display().to_string();
@@ -407,16 +562,54 @@ pub mod tests {
         let task = |history: Value| {
             let task = json!({ "id": "t", "contextId": "c", "status": { "state": "TASK_STATE_SUBMITTED" }, "history": history });
             std::fs::write(at("task"), task.to_string()).unwrap();
-            format!("--task {} --state TASK_STATE_FINE", at("task"))
+            let task = serde_json::from_value(task).unwrap();
+            let after = so_far(&task, &said(&task));
+            let after = after.unwrap_or("x".into());
+            format!(
+                "--after {after} --task {} --state TASK_STATE_FINE",
+                at("task")
+            )
         };
-        no(&sign("key", &task(json!([]))), "has no messages");
-        let said = json!([{ "messageId": "m", "role": "ROLE_USER", "parts": [] }]);
-        no(&sign("key", &task(said)), "unknown");
-        no(&sign("key", &format!("--task {}", at("none"))), "none");
-        no(&sign("key", &format!("--task {}", at("junk"))), "expected");
+        no(&sign("key", &task(json!([]))), "what you had read");
+        let old = json!([{ "messageId": "m", "role": "ROLE_USER", "parts": [] }]);
+        let new = json!([old[0], { "messageId": "n", "role": "ROLE_USER", "parts": [] }]);
+        let line = task(old);
+        no(&sign("key", &line), "unknown");
+        // The same task twice: nobody knows which one was read.
+        let text = std::fs::read_to_string(at("task")).unwrap();
+        let both = format!(r#"{{"tasks":[{text},{text}]}}"#);
+        std::fs::write(at("task"), both).unwrap();
+        no(&sign("key", &line), "what you had read");
+        // The same words, but between others or elsewhere.
+        for (from, to) in [
+            (r#""contextId":"c""#, r#""contextId":"d""#),
+            (r#""id":"t""#, r#""id":"u""#),
+            (r#""id":"t""#, r#""id":"t","metadata":{"agora.from":"cat"}"#),
+            (r#""id":"t""#, r#""id":"t","metadata":{"agora.to":"cat"}"#),
+        ] {
+            let moved = text.replace(from, to);
+            assert_ne!(moved, text);
+            std::fs::write(at("task"), moved).unwrap();
+            no(&sign("key", &line), "what you had read");
+        }
+        task(new); // it is in the same file
+        no(&sign("key", &line), "what you had read");
+        no(&sign("key", &format!("--task {}", at("task"))), "--after");
+        let twice = r#"{"id":"t","history":[],"history":[]}"#;
+        std::fs::write(at("task"), twice).unwrap();
+        let line = format!("--after m --task {}", at("task"));
+        no(&sign("key", &line), "is there twice");
+        no(
+            &sign("key", &format!("--after m --task {}", at("none"))),
+            "none",
+        );
+        no(
+            &sign("key", &format!("--after m --task {}", at("junk"))),
+            "expected",
+        );
         std::fs::write(at("other"), "{}").unwrap();
         no(
-            &sign("key", &format!("--task {}", at("other"))),
+            &sign("key", &format!("--after m --task {}", at("other"))),
             "not a task",
         );
         no(&sign("key", "--task t --conversation c"), "--conversation");

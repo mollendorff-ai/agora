@@ -2,12 +2,13 @@
 
 use super::{read_key, read_task, said};
 use crate::{
-    signature::{EXTENSION, Place, Record, seconds},
+    signature::{EXTENSION, Place, Record, may_answer, seconds},
     store::digest,
 };
-use a2a::{TaskState, new_context_id, new_message_id};
+use a2a::{Task, TaskState, new_context_id, new_message_id};
 use chrono::{DateTime, Utc};
 use clap::Args;
+use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -32,8 +33,11 @@ pub struct Sign {
     kind: Option<String>,
     /// A file with the task that you add to or answer, whole, as the server
     /// gave it to you. You sign that this is what you had read.
-    #[arg(long)]
+    #[arg(long, requires = "after")]
     task: Option<PathBuf>,
+    /// What you have read in that task: `read` in its last row from `check`.
+    #[arg(long, requires = "task")]
+    after: Option<String>,
     /// For an answer: the state you leave the task in, such as `TASK_STATE_COMPLETED`.
     #[arg(long, requires = "task")]
     state: Option<String>,
@@ -41,16 +45,52 @@ pub struct Sign {
 
 impl Sign {
     pub fn sign(&self, text: &str, now: DateTime<Utc>) -> Result<Value, String> {
-        let key = read_key(&self.key)?;
-        let task = self.task.as_deref().map(read_task).transpose()?;
-        let state: Option<TaskState> = match &self.state {
-            None => None,
-            Some(s) => Some(serde_json::from_value(json!(s)).map_err(|e| e.to_string())?),
+        let read = self.task.as_deref().zip(self.after.as_deref());
+        let task = read.map(|(file, after)| read_task(file, after));
+        let letter = Letter {
+            key: read_key(&self.key)?,
+            from: &self.from,
+            to: &self.to,
+            conversation: self.conversation.clone(),
+            id: self.id.clone(),
+            kind: self.kind.as_deref(),
+            task: task.transpose()?,
+            state: self.state.as_deref().map(state).transpose()?,
         };
-        let after = task.iter().flat_map(said).collect();
-        let place = match (&task, &state) {
+        Ok(letter.body(text, now))
+    }
+}
+
+pub fn state(name: &str) -> Result<TaskState, String> {
+    let state: TaskState = serde_json::from_value(json!(name)).map_err(|e| e.to_string())?;
+    if may_answer(&state) {
+        Ok(state)
+    } else {
+        Err(format!("no answer leaves a task in {name}"))
+    }
+}
+
+/// What a signed message needs beside its text.
+pub struct Letter<'a> {
+    pub key: SigningKey,
+    pub from: &'a str,
+    pub to: &'a str,
+    /// Left out, a new one. A task has its own.
+    pub conversation: Option<String>,
+    pub id: Option<String>,
+    pub kind: Option<&'a str>,
+    /// The task that it adds to, or with a state, answers.
+    pub task: Option<Task>,
+    pub state: Option<TaskState>,
+}
+
+impl Letter<'_> {
+    /// Signs the text, and returns the body of the request.
+    pub fn body(self, text: &str, now: DateTime<Utc>) -> Value {
+        let after = self.task.iter().flat_map(said).collect();
+        let place = match (&self.task, &self.state) {
             (None, _) => Place::Opens {
-                kind: self.kind.clone().unwrap_or_else(|| "message".into()),
+                kind: self.kind.unwrap_or("message").into(),
             },
             (Some(task), None) => Place::Adds {
                 task: task.id.clone(),
@@ -63,13 +103,13 @@ impl Sign {
             },
         };
         let record = Record {
-            from: self.from.clone(),
-            to: vec![self.to.clone()],
-            conversation: match &task {
+            from: self.from.into(),
+            to: vec![self.to.into()],
+            conversation: match &self.task {
                 Some(task) => task.context_id.clone(),
-                None => self.conversation.clone().unwrap_or_else(new_context_id),
+                None => self.conversation.unwrap_or_else(new_context_id),
             },
-            id: self.id.clone().unwrap_or_else(new_message_id),
+            id: self.id.unwrap_or_else(new_message_id),
             at: seconds(now),
             text: vec![digest(text)],
             place,
@@ -79,20 +119,20 @@ impl Sign {
             "contextId": record.conversation,
             "parts": [{ "text": text }],
             "extensions": [EXTENSION],
-            "metadata": { EXTENSION: record.sign(&key) },
+            "metadata": { EXTENSION: record.sign(&self.key) },
         });
-        if let Some(task) = &task {
+        if let Some(task) = &self.task {
             message["taskId"] = task.id.as_str().into();
         }
-        if let Some(kind) = &self.kind {
-            message["metadata"]["kind"] = kind.as_str().into();
+        if let Some(kind) = self.kind {
+            message["metadata"]["kind"] = kind.into();
         }
-        Ok(if let Some(state) = state {
+        if let Some(state) = self.state {
             json!({ "state": state, "message": message })
         } else {
             message["role"] = "ROLE_USER".into();
             json!({ "message": message })
-        })
+        }
     }
 }
 
@@ -100,7 +140,7 @@ impl Sign {
 mod tests {
     use super::*;
     use crate::{
-        agent::tests::{Crew, python, run, run_python, theirs, words_of},
+        agent::tests::{Crew, last_of, python, run, run_python, theirs, words_of},
         mcp::tests::App,
         tests::message,
     };
@@ -181,7 +221,7 @@ mod tests {
         let ask = crew.door("ann", &ask, &[]).unwrap();
         let sent = ann.ok("send", ask.clone()).await;
         assert_eq!(ann.ok("send", ask.clone()).await, sent); // sent twice, stored once
-        let (task, here) = (&sent["task"], &sent["conversation"]);
+        let here = &sent["conversation"];
         assert_eq!(*here, ask["conversation"]);
         let mail = bob.ok("inbox", json!({})).await["waiting"]["tasks"][0].clone();
         assert_eq!(mail["signature"], "not checked here"); // the door's word
@@ -189,15 +229,18 @@ mod tests {
 
         // Before an answer, each reads the thread, and the program takes it.
         let read = json!({ "conversation": here });
-        let back = |state: &str, text: &str| json!({ "from": "bob", "task": task, "state": state, "text": text });
+        let back = |state: &str, text: &str, thread: &Value| {
+            let after = last_of(thread);
+            json!({ "from": "bob", "after": after, "state": state, "text": text })
+        };
         let thread = bob.ok("thread", read.clone()).await;
-        let question = crew.door("bob", &back("question", "Now?"), &[&thread]);
+        let question = crew.door("bob", &back("question", "Now?", &thread), &[&thread]);
         bob.ok("answer", question.unwrap()).await;
         let mail = ann.ok("inbox", json!({})).await["answers"]["tasks"][0].clone();
         assert_eq!(mail["check"]["last"], true);
         assert_eq!(words(&mail), ["signed"]);
-        let add = json!({ "from": "ann", "task": task, "text": "Now." });
         let thread = ann.ok("thread", read.clone()).await;
+        let add = json!({ "from": "ann", "after": last_of(&thread), "text": "Now." });
         ann.ok("send", crew.door("ann", &add, &[&thread]).unwrap())
             .await;
         let mail = bob.ok("inbox", json!({})).await["waiting"]["tasks"][0].clone();
@@ -209,7 +252,11 @@ mod tests {
             page["total"] = json!(3);
             page["messages"] = json!(thread["messages"].as_array().unwrap()[messages]);
         }
-        let done = crew.door("bob", &back("done", "Rowed."), &[&pages[0], &pages[1]]);
+        let done = crew.door(
+            "bob",
+            &back("done", "Rowed.", &thread),
+            &[&pages[0], &pages[1]],
+        );
         let done = done.unwrap();
         bob.ok("answer", done.clone()).await;
         let plain = json!({ "to": "bob", "text": "Thanks.", "conversation": here });
@@ -293,12 +340,28 @@ mod tests {
         }
         let read = json!({ "conversation": good["conversation"] });
         let thread = bob.ok("thread", read).await;
-        let answer = json!({ "from": "bob", "task": task, "state": "done", "text": "Yes." });
+        let answer =
+            json!({ "from": "bob", "after": last_of(&thread), "state": "done", "text": "Yes." });
         crew.door("bob", &answer, &[&thread]).unwrap();
+        // The server shows the same words again, but between others or elsewhere.
+        for (field, value) in [
+            ("to", json!(["cat"])),
+            ("from", json!("cat")),
+            ("task", json!("another")),
+        ] {
+            let mut moved = thread.clone();
+            moved["messages"][0][field] = value;
+            let got = crew.door("bob", &answer, &[&moved]).unwrap_err();
+            assert!(got.contains("what you had read"), "{field} {got}");
+        }
+        let mut moved = thread.clone();
+        moved["conversation"] = json!("another");
+        let got = crew.door("bob", &answer, &[&moved]).unwrap_err();
+        assert!(got.contains("what you had read"), "{got}");
         for (field, value, why) in [
             ("state", json!("TASK_STATE_COMPLETED"), "one of taken"),
             ("state", json!(null), "every field is text"),
-            ("task", json!("t"), "no such task"),
+            ("after", json!("t"), "what you had read"),
             ("from", json!("cat"), "not yours"),
             ("from", json!("ann"), "an addition has none"),
         ] {
