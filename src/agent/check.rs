@@ -13,8 +13,16 @@ pub fn read_tasks(input: &str) -> Result<Vec<Task>, String> {
     once(input.as_bytes()).map_err(|e| format!("{not}: {e}"))?;
     let input: Value = serde_json::from_str(input).map_err(wrong)?;
     // Another program could take another one of these, and show other words.
-    let kinds = ["tasks", "task", "history", "messages", "signature"];
-    if kinds.iter().filter(|k| input.get(k).is_some()).count() > 1 {
+    let itself = ["history", "status"];
+    let kinds = [
+        &["tasks"][..],
+        &["task"],
+        &itself,
+        &["messages"],
+        &["signature"],
+    ];
+    let is = |names: &&[&str]| names.iter().any(|name| input.get(name).is_some());
+    if kinds.into_iter().filter(is).count() > 1 {
         return Err(format!("{not}: it is more than one of these"));
     }
     match (input.get("tasks"), input.get("task")) {
@@ -158,7 +166,7 @@ fn check_task(
         failed |= shown == Shown::Failed;
         // Nobody goes on after a message that failed.
         if let Some(read) = before.get(..=number).filter(|_| !failed) {
-            row["read"] = json!(so_far(read));
+            row["read"] = json!(so_far(task, read));
         }
         if let Some(note) = note {
             row["note"] = note.into();
@@ -501,6 +509,15 @@ mod tests {
         assert_eq!(crew.words(&task), ["signed"; 2]);
         let read = json!({ "conversation": "c1" });
         let pages = [bob.ok("thread", read.clone()).await];
+        // Nobody goes on after a message that they were not shown whole.
+        let mut cut = pages[0].clone();
+        let number = |cut: &Value, n: usize| cut["messages"][n]["task"] == *id;
+        let first = (0..3).find(|n| number(&cut, *n)).unwrap();
+        cut["messages"][first]["more"] = json!(true);
+        for (n, row) in check(&cut).iter().enumerate() {
+            let read = row.get("read").is_some();
+            assert_eq!(read, !number(&cut, n), "{n} {row}");
+        }
         let done =
             json!({ "from": "bob", "after": last_of(&pages[0]), "state": "done", "text": "Two." });
         let done = crew.door("bob", &done, &[&pages[0]]).unwrap();

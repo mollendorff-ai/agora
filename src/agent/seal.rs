@@ -2,7 +2,7 @@
 
 use super::{
     check::{check, messages, more_pages, read_tasks},
-    fact, go_on, read_key,
+    fact, failed, go_on, read_key,
     sign::{Letter, state},
     write_key,
 };
@@ -212,12 +212,22 @@ pub fn open(list: &KeyList, keys: &[Identity], tasks: &[Task]) -> Vec<Value> {
             }
             Err(why) => {
                 row["seal"] = Shown::Failed.word().into();
-                row.as_object_mut().map(|row| row.remove("read"));
                 if !in_the_open {
                     row["text"] = Value::Null; // it would only look like a message
                 }
                 let note = row["note"].as_str().map(|note| format!("; {note}"));
                 row["note"] = format!("{why}{}", note.unwrap_or_default()).into();
+            }
+        }
+    }
+    // Nobody goes on after a message that failed.
+    let mut rest = rows.iter_mut();
+    for task in tasks {
+        let mut stop = false;
+        for row in rest.by_ref().take(messages(task).len()) {
+            stop |= failed(row);
+            if let Some(row) = row.as_object_mut().filter(|_| stop) {
+                row.remove("read");
             }
         }
     }
@@ -944,32 +954,43 @@ mod tests {
         swapped["tasks"][0]["id"] = json!("t1");
         swapped["tasks"][1]["id"] = json!("t0");
         let read = &last_of(&all["tasks"][0]);
-        for (all, task) in [(&all, "t0"), (&swapped, "t1")] {
-            let rows = crew.opened("bob", all);
-            assert!(rows.iter().all(|row| row["seal"] == "opened"));
-            assert_eq!(rows[0]["read"], json!(read));
-            let yes = json!({
-                "from": "bob", "to": "ann", "after": read,
-                "state": "TASK_STATE_COMPLETED", "text": "Yes, go on.",
-            });
-            let line = format!("--after {read} {DONE}");
-            for yes in [
-                crew.go_on("bob", "ann", all, &line, "Yes, go on."),
-                crew.python_seals(&yes, Some(all)).unwrap(),
-            ] {
-                assert_eq!(yes["message"]["taskId"], task);
-                let jws = text_of(&yes["message"]["metadata"], EXTENSION);
-                let (_, record): (_, Record) = signature::open(jws, "agora-message").unwrap();
-                let mut question = tidy["message"].clone();
-                question["metadata"] = json!({});
-                let question = serde_json::from_value(question).unwrap();
-                let place = Place::Answers {
-                    task: task.into(),
-                    after: vec![signature::read("ann", &question)],
-                    state: a2a::TaskState::Completed,
-                };
-                assert_eq!(record.place, place);
-            }
+        let yes = json!({
+            "from": "bob", "to": "ann", "after": read,
+            "state": "TASK_STATE_COMPLETED", "text": "Yes, go on.",
+        });
+        let rows = crew.opened("bob", &swapped);
+        assert!(
+            rows.iter()
+                .all(|row| row["seal"] == "opened" && row["read"] != json!(read))
+        );
+        let line = format!(
+            "--conversation {} --after {read} {DONE}",
+            crew.keep(&swapped)
+        );
+        let wrong = run(&crew.seal_line("bob", "ann", &line), "Yes.", Utc::now()).unwrap_err();
+        assert!(wrong.contains("what you had read"), "{wrong}");
+        let wrong = crew.python_seals(&yes, Some(&swapped)).unwrap_err();
+        assert!(wrong.contains("what you had read"), "{wrong}");
+        let rows = crew.opened("bob", &all);
+        assert!(rows.iter().all(|row| row["seal"] == "opened"));
+        assert_eq!(rows[0]["read"], json!(read));
+        let line = format!("--after {read} {DONE}");
+        for yes in [
+            crew.go_on("bob", "ann", &all, &line, "Yes, go on."),
+            crew.python_seals(&yes, Some(&all)).unwrap(),
+        ] {
+            assert_eq!(yes["message"]["taskId"], "t0");
+            let jws = text_of(&yes["message"]["metadata"], EXTENSION);
+            let (_, record): (_, Record) = signature::open(jws, "agora-message").unwrap();
+            let mut question = tidy["message"].clone();
+            question["metadata"] = json!({});
+            let question = serde_json::from_value(question).unwrap();
+            let place = Place::Answers {
+                task: "t0".into(),
+                after: vec![signature::read("ann", &question)],
+                state: a2a::TaskState::Completed,
+            };
+            assert_eq!(record.place, place);
         }
         // Or it says so only in the messages.
         let mut inside = all.clone();
@@ -1040,9 +1061,9 @@ mod tests {
             crew.craft("ann", "bob", &inside, &["ann", "bob"])
         };
         let start = starts("Row?");
-        let text = start["message"]["parts"][0]["text"].as_str().unwrap();
-        let name =
-            name_of(&json!({ "from": "ann", "id": start["message"]["messageId"], "text": text }));
+        let text = text_of(&start["message"]["parts"][0], "text");
+        let id = &start["message"]["messageId"];
+        let name = name_of(&json!({ "from": "ann", "id": id, "text": text }));
         let next = |from: &str, to: &str, conversation: &str, name: &str| {
             let inside = Inside {
                 from: from.into(),
@@ -1069,6 +1090,23 @@ mod tests {
                 crew.seals("ann", &all),
                 ["opened", word],
                 "{from} {conversation}"
+            );
+        }
+        // After a message that failed, none has a `read`, though it opens.
+        let broken = next("ann", "bob", "c1", &"0".repeat(64));
+        let mut all = shown(&[("ann", "bob", &start), ("ann", "bob", &broken)]);
+        let good = &next("bob", "ann", "c1", &name)["message"]["parts"][0];
+        let late = crew.reply("bob", "ann", &all["tasks"][1], DONE, text_of(good, "text"));
+        let late = &shown(&[("bob", "ann", &late)])["tasks"][0]["history"][0];
+        let asked = all["tasks"][1]["history"][0].take();
+        all["tasks"][1]["history"] = json!([asked, late]);
+        all["tasks"][1]["status"]["state"] = json!("TASK_STATE_COMPLETED");
+        for who in ["ann", "bob"] {
+            let rows = crew.opened(who, &all);
+            let got = [0, 1, 2].map(|n| (text_of(&rows[n], "seal"), rows[n].get("read").is_some()));
+            assert_eq!(
+                got,
+                [("opened", true), ("failed", false), ("opened", false)]
             );
         }
         // To go on, there must be one start, and between the two who go on.

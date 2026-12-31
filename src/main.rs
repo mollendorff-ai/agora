@@ -70,11 +70,17 @@ enum Server {
     Verify,
 }
 
+/// A server or a file must not be able to write a line of its own in what this
+/// program says.
+fn one_line(text: &str) -> String {
+    text.replace(char::is_control, " ")
+}
+
 fn main() -> std::process::ExitCode {
     match run(Cli::parse()) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("agora: {e}");
+            eprintln!("{}", one_line(&format!("agora: {e}")));
             std::process::ExitCode::FAILURE
         }
     }
@@ -153,7 +159,7 @@ fn run_own(own: &agent::Own) -> Result<(), Box<dyn Error>> {
     let (out, failed, notes) = own.run(input, chrono::Utc::now())?;
     println!("{out}");
     for note in notes {
-        eprintln!("agora: note: {note}");
+        eprintln!("{}", one_line(&format!("agora: note: {note}")));
     }
     if failed > 0 {
         return Err(format!("messages that do not hold: {failed}").into());

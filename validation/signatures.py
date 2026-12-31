@@ -165,6 +165,11 @@ def sign(key, typ, payload):
     return f"{signed}.{encode(made.stdout)}"
 
 
+def one_line(text):
+    """A server or a file must not be able to write a line of its own in what a program says."""
+    return "".join(c if c.isprintable() else " " for c in str(text))
+
+
 def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
@@ -183,22 +188,29 @@ def joined(pages):
     return pages[0] | {"messages": messages}
 
 
-def so_far(digests):
-    """Everything that a reader has read in a task, in one digest."""
-    return digest("".join(digests))
+def so_far(conversation, task, sides, digests):
+    """What a reader has read in a task, in one digest: where it is, between whom, and every word. An
+    answer takes nothing else from the server. Nobody has read a task that has no messages."""
+    return digest("".join([*map(digest, [conversation, task, *sorted(sides)]), *digests])) if digests else None
 
 
-def go_on(tasks, after):
+def go_on(reads, after):
     """The number of the task that someone adds to, found by what they had read in it, and by nothing
     else. A name could stand for other words the next time: the id of a task is the server's word, and
     so is the id of a message that nobody signed."""
-    found = [number for number, digests in enumerate(tasks) if digests and so_far(digests) == after]
     need(
-        len(found) == 1,
+        reads.count(after) == 1,
         "no task in it is what you had read. Something is new there, or was changed. Check it, read it "
         "again, and give the `read` of the last row of the task",
     )
-    return found[0]
+    return reads.index(after)
+
+
+def sides_of(thread, task):
+    """The two sides of a task, as its first message has them."""
+    first = next(m for m in thread["messages"] if m["task"] == task)
+    need(len(first["to"]) == 1, "it is not to one agent")
+    return [first["from"], *first["to"]]
 
 
 def reply(given, pages):
@@ -209,13 +221,14 @@ def reply(given, pages):
         tasks.setdefault(message["task"], []).append(message)
     tasks = list(tasks.values())
     digests = [[said(m["from"], m["id"], m["text"]) for m in task] for task in tasks]
-    number = go_on(digests, given["after"])
-    earlier, after = tasks[number], digests[number]
-    opener, others = earlier[0]["from"], earlier[0]["to"]
-    need(len(others) == 1 and given["from"] in (opener, *others), "the task is not yours")
+    names = [task[0]["task"] for task in tasks]
+    where = [(thread["conversation"], name, sides_of(thread, name)) for name in names]
+    number = go_on([so_far(*place, said) for place, said in zip(where, digests)], given["after"])
+    (conversation, task, (opener, other)), after = where[number], digests[number]
+    need(given["from"] in (opener, other), "the task is not yours")
     need((given["from"] != opener) == ("state" in given), "an answer has a state, and an addition has none")
-    to = others[0] if given["from"] == opener else opener
-    return {"to": to, "task": earlier[0]["task"], "conversation": thread["conversation"]}, after
+    to = other if given["from"] == opener else opener
+    return {"to": to, "task": task, "conversation": conversation}, after
 
 
 def for_door(key, given, pages):
@@ -547,7 +560,8 @@ def from_door(thread, number):
 
 def tasks_in(given):
     """The tasks in what the server returned. Another program could take another one of these."""
-    kinds = {"tasks", "task", "history", "messages", "signature"} & set(given)
+    kinds = {"status": "history"}
+    kinds = {kinds.get(k, k) for k in given} & {"tasks", "task", "history", "messages", "signature"}
     need(len(kinds) < 2, "this is more than one of a task, a list of tasks and a thread")
     return given.get("tasks", [given.get("task", given)])
 
@@ -555,7 +569,8 @@ def tasks_in(given):
 def listed(given):
     """For each message, how to read it. Reading one may fail, and the rest go on."""
     door = isinstance(given.get("messages"), list) or "signature" in given
-    a2a = isinstance(given.get("tasks"), list) or isinstance(given.get("task"), dict) or "history" in given
+    a2a = isinstance(given.get("tasks"), list) or isinstance(given.get("task"), dict)
+    a2a = a2a or "history" in given or "status" in given
     need(not (door and a2a), "this is more than one of a task, a list of tasks and a thread")
     if isinstance(given.get("messages"), list):
         need("signature" not in given, "this is a thread and a message in one")
@@ -575,7 +590,9 @@ def listed(given):
 
 def row(agents, seen, read, where, twice=False):
     """What a reader may rely on, for one message."""
-    out, notes, more = {"signature": "failed"}, [], []
+    out, notes, more, there = {"signature": "failed"}, [], [], where[0]
+    here = there["messages"][where[1]] if read is from_door else there
+    here = here.get("task" if read is from_door else "id") if isinstance(here, dict) else None
     try:
         task, message, before, whole, last, more, alone = read(*where)
         sender, opener = fact(message, "from"), fact(task, "from")
@@ -608,16 +625,22 @@ def row(agents, seen, read, where, twice=False):
                 out["follows"] = [b[0] for b in before]
             if missing > 0:
                 out["missing"] = missing
-        out["signature"] = word
         # Nobody goes on after a message that failed. Without its history, a task was not read.
-        if (read is from_door or task.get("history")) and ("failed", "in", task["id"]) not in seen:
-            out["read"] = so_far([*(b[1] for b in before), said(sender, message["messageId"], shown_text(message))])
+        digests = [*(b[1] for b in before), said(sender, message["messageId"], shown_text(message))]
+        if ("failed", "in", here) in seen:
+            pass
+        elif read is from_door and "conversation" in there:
+            out["read"] = so_far(there["conversation"], here, sides_of(there, here), digests)
+        elif read is from_a2a and task.get("history"):
+            out["read"] = so_far(task["contextId"], here, [opener, fact(task, "to")], digests)
+        out["signature"] = word
     except (Wrong, ValueError) as error:
         notes = [str(error)]
     except (KeyError, TypeError, AttributeError) as error:
         notes = [f"it is not whole, so copy all of it: {error}"]
-    if out["signature"] == "failed" and "task" in out:
-        seen.add(("failed", "in", out["task"]))
+    if out["signature"] == "failed":
+        out.pop("read", None)
+        seen.add(("failed", "in", here if isinstance(here, str) else None))
     if any(notes):
         out["note"] = "; ".join(filter(None, notes))
     if more:
@@ -652,6 +675,6 @@ if __name__ == "__main__":
     try:
         main(*sys.argv[1:])
     except (Wrong, ValueError) as error:
-        sys.exit(f"signatures.py: {error}")
+        sys.exit(one_line(f"signatures.py: {error}"))
     except (KeyError, TypeError, AttributeError) as error:
-        sys.exit(f"signatures.py: this is not a task, a list of tasks or a thread: {error}")
+        sys.exit(one_line(f"signatures.py: this is not a task, a list of tasks or a thread: {error}"))

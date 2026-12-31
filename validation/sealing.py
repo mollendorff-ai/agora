@@ -50,7 +50,7 @@ NOT_ALL = (
 
 def tell(note):
     if note:
-        print(f"sealing.py: note: {note}", file=sys.stderr)
+        print(signed.one_line(f"sealing.py: note: {note}"), file=sys.stderr)
 
 
 def age(args, given, why=""):
@@ -189,7 +189,6 @@ def opened(agents, key, given):
         row.setdefault("conversation", task["contextId"])  # the server's word
         if why:
             row["seal"] = "failed"
-            row.pop("read", None)
             row["note"] = "; ".join(filter(None, (why, row.get("note"))))
             if yes:
                 row["text"] = None  # it would only look like a message
@@ -199,6 +198,11 @@ def opened(agents, key, given):
                 row |= {"starts": found["starts"], "who": WHO}
         else:
             row["seal"] = "not sealed"
+    stopped = set()  # nobody goes on after a message that failed
+    for row, (task, _) in zip(rows, messages):
+        stopped |= {task["id"]} if bad([row]) else set()
+        if task["id"] in stopped:
+            row.pop("read", None)
     return rows, names
 
 
@@ -256,7 +260,9 @@ def seal(key, signer, key_list, given, conversation=None):
             [signed.said(signed.fact(m, "from"), m["messageId"], signed.shown_text(m)) for m in task.get("history") or []]
             for task in tasks
         ]
-        number = signed.go_on(digests, given["after"])
+        where = [(t["contextId"], t["id"], [signed.fact(t, "from"), signed.fact(t, "to")]) for t in tasks]
+        reads = [signed.so_far(*place, said) for place, said in zip(where, digests)]
+        number = signed.go_on(reads, given["after"])
         task, after = tasks[number], digests[number]
         sides = (to, sender) if "state" in given else (sender, to)
         need(
@@ -320,6 +326,6 @@ if __name__ == "__main__":
     try:
         main(*sys.argv[1:])
     except (Wrong, ValueError, OSError) as error:
-        sys.exit(f"sealing.py: {error}")
+        sys.exit(signed.one_line(f"sealing.py: {error}"))
     except (KeyError, TypeError, AttributeError) as error:
-        sys.exit(f"sealing.py: this is not a task or a list of tasks: {error}")
+        sys.exit(signed.one_line(f"sealing.py: this is not a task or a list of tasks: {error}"))

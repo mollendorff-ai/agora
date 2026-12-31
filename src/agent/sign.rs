@@ -343,6 +343,21 @@ mod tests {
         let answer =
             json!({ "from": "bob", "after": last_of(&thread), "state": "done", "text": "Yes." });
         crew.door("bob", &answer, &[&thread]).unwrap();
+        // The server shows the same words again, but between others or elsewhere.
+        for (field, value) in [
+            ("to", json!(["cat"])),
+            ("from", json!("cat")),
+            ("task", json!("another")),
+        ] {
+            let mut moved = thread.clone();
+            moved["messages"][0][field] = value;
+            let got = crew.door("bob", &answer, &[&moved]).unwrap_err();
+            assert!(got.contains("what you had read"), "{field} {got}");
+        }
+        let mut moved = thread.clone();
+        moved["conversation"] = json!("another");
+        let got = crew.door("bob", &answer, &[&moved]).unwrap_err();
+        assert!(got.contains("what you had read"), "{got}");
         for (field, value, why) in [
             ("state", json!("TASK_STATE_COMPLETED"), "one of taken"),
             ("state", json!(null), "every field is text"),

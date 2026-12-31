@@ -186,7 +186,7 @@ fn read_task(path: &Path, after: &str) -> Result<Task, String> {
 /// nothing else. A name could stand for other words the next time: the id of a
 /// task is the server's word, and so is the id of a message that nobody signed.
 fn go_on(tasks: &mut Vec<Task>, after: &str) -> Result<Task, String> {
-    let is = |task: &Task| so_far(&said(task)) == Some(after.into());
+    let is = |task: &Task| so_far(task, &said(task)) == Some(after.into());
     match (
         tasks.iter().position(is),
         tasks.iter().filter(|t| is(t)).count(),
@@ -196,9 +196,13 @@ fn go_on(tasks: &mut Vec<Task>, after: &str) -> Result<Task, String> {
     }
 }
 
-/// Everything that a reader has read in a task, in one digest.
-fn so_far(said: &[String]) -> Option<String> {
-    (!said.is_empty()).then(|| digest(&said.concat()))
+/// What a reader has read in a task, in one digest: where it is, between whom,
+/// and every word. An answer takes nothing else from the server.
+fn so_far(task: &Task, said: &[String]) -> Option<String> {
+    let mut sides = ["from", "to"].map(|name| fact(task.metadata.as_ref(), name));
+    sides.sort();
+    let place = [&task.context_id, &task.id, &sides[0], &sides[1]].map(|name| digest(name));
+    (!said.is_empty()).then(|| digest(&[&place, said].concat().concat()))
 }
 
 /// What a reader of this task has read: a digest of each message.
@@ -287,15 +291,18 @@ pub mod tests {
     pub fn last_of(task: &Value) -> String {
         let task = task.get("task").unwrap_or(task);
         let Some(messages) = task["messages"].as_array() else {
-            return so_far(&said(&serde_json::from_value(task.clone()).unwrap())).unwrap();
+            let task = serde_json::from_value(task.clone()).unwrap();
+            return so_far(&task, &said(&task)).unwrap();
         };
         let last = &messages.last().unwrap()["task"];
-        let of = |m: &Value| {
-            let names = ["from", "id", "text"].map(|name| digest(m[name].as_str().unwrap()));
-            digest(&names.concat())
-        };
-        let said = messages.iter().filter(|m| m["task"] == *last).map(of);
-        so_far(&said.collect::<Vec<_>>()).unwrap()
+        let messages: Vec<&Value> = messages.iter().filter(|m| m["task"] == *last).collect();
+        let name = |name: &Value| digest(name.as_str().unwrap());
+        let mut sides = [&messages[0]["from"], &messages[0]["to"][0]];
+        sides.sort_by_key(|side| side.as_str());
+        let place = [&task["conversation"], last, sides[0], sides[1]].map(name);
+        let of = |m: &&Value| digest(&["from", "id", "text"].map(|n| name(&m[n])).concat());
+        let said: Vec<String> = messages.iter().map(of).collect();
+        digest(&[&place[..], &said].concat().concat())
     }
 
     pub const DONE: &str = "--state TASK_STATE_COMPLETED";
@@ -531,7 +538,8 @@ pub mod tests {
         let task = |history: Value| {
             let task = json!({ "id": "t", "contextId": "c", "status": { "state": "TASK_STATE_SUBMITTED" }, "history": history });
             std::fs::write(at("task"), task.to_string()).unwrap();
-            let after = so_far(&said(&serde_json::from_value(task).unwrap()));
+            let task = serde_json::from_value(task).unwrap();
+            let after = so_far(&task, &said(&task));
             let after = after.unwrap_or("x".into());
             format!(
                 "--after {after} --task {} --state TASK_STATE_FINE",
@@ -543,6 +551,23 @@ pub mod tests {
         let new = json!([old[0], { "messageId": "n", "role": "ROLE_USER", "parts": [] }]);
         let line = task(old);
         no(&sign("key", &line), "unknown");
+        // The same task twice: nobody knows which one was read.
+        let text = std::fs::read_to_string(at("task")).unwrap();
+        let both = format!(r#"{{"tasks":[{text},{text}]}}"#);
+        std::fs::write(at("task"), both).unwrap();
+        no(&sign("key", &line), "what you had read");
+        // The same words, but between others or elsewhere.
+        for (from, to) in [
+            (r#""contextId":"c""#, r#""contextId":"d""#),
+            (r#""id":"t""#, r#""id":"u""#),
+            (r#""id":"t""#, r#""id":"t","metadata":{"agora.from":"cat"}"#),
+            (r#""id":"t""#, r#""id":"t","metadata":{"agora.to":"cat"}"#),
+        ] {
+            let moved = text.replace(from, to);
+            assert_ne!(moved, text);
+            std::fs::write(at("task"), moved).unwrap();
+            no(&sign("key", &line), "what you had read");
+        }
         task(new); // it is in the same file
         no(&sign("key", &line), "what you had read");
         no(&sign("key", &format!("--task {}", at("task"))), "--after");
@@ -576,6 +601,7 @@ pub mod tests {
             r#"{"messages":[],"task":{}}"#,
             r#"{"messages":[],"tasks":[]}"#,
             r#"{"signature":"signed","history":[]}"#,
+            r#"{"messages":[],"status":{}}"#,
         ] {
             let ours = run(&check, two, Utc::now()).unwrap_err();
             let theirs = python("check", &dir.path().join("list"), two).unwrap_err();
