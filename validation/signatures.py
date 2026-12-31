@@ -101,10 +101,11 @@ def never(name):
 
 
 def parse(text):
-    """JSON with no field there twice, no NaN or Infinity, which JSON has not, and no half letters."""
+    """JSON in UTF-8, with no field there twice, nothing that is no number, and no half letters."""
+    text = text.decode() if isinstance(text, bytes) else text
     try:
         value = json.loads(text, object_pairs_hook=once, parse_constant=never)
-        json.dumps(value, ensure_ascii=False).encode()
+        json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
     except RecursionError as error:
         raise Wrong("too deep to read") from error
     except UnicodeEncodeError as error:
@@ -182,34 +183,48 @@ def joined(pages):
     return pages[0] | {"messages": messages}
 
 
+def newest(tasks, name):
+    """The messages of the task whose newest one has this id. Its sender made that id. The id of the
+    task is the server's word, so it could stand for another question the next time."""
+    found = [(task, m) for task in tasks for m in task if name in (m.get("id"), m.get("messageId"))]
+    need(len(found) == 1, f"it needs exactly one message with the id {name}")
+    [(task, message)] = found
+    need(task[-1] is message, f"{name} is not the newest message of the task. Read what came after it")
+    return task
+
+
 def reply(given, pages):
     """What the thread says about an answer: where it goes, and what came before."""
     thread = joined(pages)
-    earlier = [m for m in thread["messages"] if m["task"] == given["task"]]
-    need(earlier, "the thread has no such task")
+    tasks = {}
+    for message in thread["messages"]:
+        tasks.setdefault(message["task"], []).append(message)
+    earlier = newest(tasks.values(), given["after"])
     opener, others = earlier[0]["from"], earlier[0]["to"]
     need(len(others) == 1 and given["from"] in (opener, *others), "the task is not yours")
     need((given["from"] != opener) == ("state" in given), "an answer has a state, and an addition has none")
     to = others[0] if given["from"] == opener else opener
     after = [said(m["from"], m["id"], m["text"]) for m in earlier]
-    return {"to": to, "conversation": thread["conversation"]}, after
+    return {"to": to, "task": earlier[0]["task"], "conversation": thread["conversation"]}, after
 
 
 def for_door(key, given, pages):
     """Signs a message, and returns what to give the tool, field by field."""
     given = parse(given)
-    answers = isinstance(given, dict) and "task" in given
+    answers = isinstance(given, dict) and "after" in given
     if answers:
-        fields(given, ("from", "text", "task"), ("id", "state"))
+        fields(given, ("from", "text", "after"), ("id", "state"))
     else:
         fields(given, ("from", "to", "text"), ("conversation", "id", "kind"))
-    need(answers == bool(pages), "a task and its thread go together, and one of them is missing")
+    need(answers == bool(pages), "`after` and its thread go together, and one of them is missing")
     need(all(isinstance(v, str) and v for v in given.values()), "every field is text")
-    task, state, after = given.get("task"), given.get("state"), None
+    state, after = given.get("state"), None
     need(not state or state in WORDS, f"the state is one of {', '.join(WORDS)}")
     if answers:
         where, after = reply(given, pages)
         given |= where
+        del given["after"]
+    task = given.get("task")
     given = {"conversation": str(uuid4()), "id": str(uuid4())} | given
     if state:
         place = {"answers": {"task": task, "after": after, "state": WORDS[state]}}
@@ -451,7 +466,7 @@ def unused(agents, message):
 # --- What was given: the form of A2A, or what the door's tools show
 #
 # Each reader below returns the task, the message, the ones before it in the task
-# (the id and the digest of each), whether that is surely all of them, whether it
+# (the sender and id, and the digest, of each), whether that is surely all of them, whether it
 # is the last, the names of what nobody signs, and what else to tell.
 
 
@@ -468,7 +483,7 @@ def from_a2a(task, messages, number):
     if task.get("artifacts") or not all(map(is_text, message["parts"])):
         more = ["the message or its task also holds things that nobody signs"]
     ids = [(fact(m, "from"), m["messageId"], shown_text(m)) for m in messages[:number]]
-    before = [(each[1], said(*each)) for each in ids]
+    before = [({"from": each[0], "id": each[1]}, said(*each)) for each in ids]
     return task, message, before, False, number + 1 == len(messages), more, ""
 
 
@@ -501,7 +516,7 @@ def from_door(thread, number):
     messages, last, note = thread["messages"], more.get("last"), ""
     whole = thread.get("total") == len(messages)
     before = [m for m in messages[:number] if m["task"] == shown["task"]]
-    before = [(m["id"], said(m["from"], m["id"], m["text"])) for m in before]
+    before = [({"from": m["from"], "id": m["id"]}, said(m["from"], m["id"], m["text"])) for m in before]
     if "more" in shown:
         note = "only a part of it is shown"
     if more:
@@ -552,15 +567,20 @@ def row(agents, seen, read, where, twice=False):
             "id": message["messageId"],
             "text": shown_text(message),
         }
-        need(not twice, "the server shows this task twice")  # each time, others could be missing
-        name = (sender, message["messageId"])
-        need(name not in seen, "the server shows two messages with this id")
+        name, start = (sender, message["messageId"]), ("start", "of", task["id"])
+        known = name in seen
         seen.add(name)
+        need(not twice, "the server shows this task twice")  # each time, others could be missing
+        need(not known, "the server shows two messages with this id")
+        need(message.get("taskId") in (None, task["id"]), "the server names two tasks for it")
+        whole = whole or start in seen  # after a signed start, nothing before it can be missing
         word, note, record = check(agents, task, message, [b[1] for b in before], whole, last)
         notes = [note, alone]
         if record:  # only what the sender signed, and no word of the server's
             at = time(record["at"]).astimezone(UTC).isoformat().replace("+00:00", "Z")
             [(place, facts)] = record["place"].items()
+            if place == "opens":
+                seen.add(start)
             missing = len(facts.get("after", [])) - len(before)
             facts = {name: value for name, value in facts.items() if name != "after"}
             out = record | {"at": at, "text": out["text"], "place": {place: facts}}

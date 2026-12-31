@@ -4,7 +4,7 @@
 use crate::{
     mailbox::OWN,
     policy::is_name,
-    signature::{Entry, KeyList, Shown, read},
+    signature::{Entry, KeyList, Shown, once, read},
 };
 use a2a::Task;
 use chrono::{DateTime, Utc};
@@ -176,13 +176,26 @@ fn fact(metadata: Option<&HashMap<String, Value>>, name: &str) -> String {
 fn read_task(path: &Path) -> Result<Task, String> {
     let wrong = |e: String| format!("{}: {e}", path.display());
     let text = std::fs::read_to_string(path).map_err(|e| wrong(e.to_string()))?;
+    // Programs differ on which of two counts, and the reader may have read the other.
+    once(text.as_bytes()).map_err(wrong)?;
     let value: Value = serde_json::from_str(&text).map_err(|e| wrong(e.to_string()))?;
     let task: Task = serde_json::from_value(value.get("task").unwrap_or(&value).clone())
         .map_err(|e| wrong(format!("this is not a task: {e}")))?;
-    if task.history.as_ref().is_none_or(Vec::is_empty) {
-        return Err(wrong("the task has no messages. Read all of it".into()));
-    }
     Ok(task)
+}
+
+/// Whether this is the newest message of the task. Whoever adds to a task names
+/// what they have read by the id of a message, which its sender made. The id of
+/// the task is the server's word, so it could stand for another question the
+/// next time.
+fn newest(task: &Task, id: &str) -> Result<(), String> {
+    match task.history.iter().flatten().next_back() {
+        None => Err("the task has no messages. Read all of it".into()),
+        Some(message) if message.message_id == id => Ok(()),
+        Some(_) => Err(format!(
+            "{id} is not the newest message of the task. Read what came after it"
+        )),
+    }
 }
 
 /// What a reader of this task has read: a digest of each message.
@@ -266,6 +279,15 @@ pub mod tests {
         rows.iter().map(word).collect()
     }
 
+    /// The id of the newest message of a task, or of the last one in a thread.
+    pub fn last_of(task: &Value) -> String {
+        let task = task.get("task").unwrap_or(task);
+        let all = task.get("history").unwrap_or(&task["messages"]).as_array();
+        let last = all.unwrap().last().unwrap();
+        let id = last.get("messageId").unwrap_or(&last["id"]);
+        id.as_str().unwrap().to_owned()
+    }
+
     pub const DONE: &str = "--state TASK_STATE_COMPLETED";
 
     /// Ann and Bob, each with a key in a file, and a server with their key list.
@@ -337,7 +359,9 @@ pub mod tests {
         pub fn reply(&self, from: &str, to: &str, task: &Value, more: &str, text: &str) -> Value {
             let file = self.dir.path().join("task");
             std::fs::write(&file, task.to_string()).unwrap();
-            self.sign(from, to, &format!("--task {} {more}", file.display()), text)
+            let after = last_of(task);
+            let line = format!("--task {} --after {after} {more}", file.display());
+            self.sign(from, to, &line, text)
         }
 
         /// What the program in Python gives for the door.
@@ -497,16 +521,29 @@ pub mod tests {
         let task = |history: Value| {
             let task = json!({ "id": "t", "contextId": "c", "status": { "state": "TASK_STATE_SUBMITTED" }, "history": history });
             std::fs::write(at("task"), task.to_string()).unwrap();
-            format!("--task {} --state TASK_STATE_FINE", at("task"))
+            format!("--after m --task {} --state TASK_STATE_FINE", at("task"))
         };
         no(&sign("key", &task(json!([]))), "has no messages");
         let said = json!([{ "messageId": "m", "role": "ROLE_USER", "parts": [] }]);
-        no(&sign("key", &task(said)), "unknown");
-        no(&sign("key", &format!("--task {}", at("none"))), "none");
-        no(&sign("key", &format!("--task {}", at("junk"))), "expected");
+        no(&sign("key", &task(said.clone())), "unknown");
+        let old = task(said).replace("--after m", "--after l");
+        no(&sign("key", &old), "l is not the newest message");
+        no(&sign("key", &format!("--task {}", at("task"))), "--after");
+        let twice = r#"{"id":"t","history":[],"history":[]}"#;
+        std::fs::write(at("task"), twice).unwrap();
+        let line = format!("--after m --task {}", at("task"));
+        no(&sign("key", &line), "is there twice");
+        no(
+            &sign("key", &format!("--after m --task {}", at("none"))),
+            "none",
+        );
+        no(
+            &sign("key", &format!("--after m --task {}", at("junk"))),
+            "expected",
+        );
         std::fs::write(at("other"), "{}").unwrap();
         no(
-            &sign("key", &format!("--task {}", at("other"))),
+            &sign("key", &format!("--after m --task {}", at("other"))),
             "not a task",
         );
         no(&sign("key", "--task t --conversation c"), "--conversation");

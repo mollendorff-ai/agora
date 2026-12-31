@@ -43,8 +43,8 @@ WHO = (
     "writes to whom, when, and how much."
 )
 NOT_ALL = (
-    "the server says that there is more than this. Get all of the conversation: use "
-    "`nextPageToken`, or a larger `pageSize`"
+    "the server says that there is more than this. Get all of the conversation in one answer, "
+    "with a larger `pageSize`"
 )
 
 
@@ -220,12 +220,12 @@ def continues(agents, key, tasks, both):
 
 def seal(key, signer, key_list, given, conversation=None):
     """The body of a request, with a sealed text and its signature."""
-    fields(given, ("from", "to", "text"), ("id", "kind", "task", "state"))
+    fields(given, ("from", "to", "text"), ("id", "kind", "after", "state"))
     need(all(isinstance(v, str) and v for v in given.values()), "every field is text")
-    need("state" not in given or "task" in given, "a state is for the answer to a task")
+    need("state" not in given or "after" in given, "a state is for the answer to a task")
     need(given.get("state", signed.WORKING) in signed.WORDS.values(), "no answer leaves a task in this state")
-    need("kind" not in given or "task" not in given, "a kind is for a new task")
-    need("task" not in given or conversation, "to add to a task, give its whole conversation")
+    need("kind" not in given or "after" not in given, "a kind is for a new task")
+    need("after" not in given or conversation, "to add to a task, give its whole conversation")
     (agents, sealing), sender, to = signed.load(key_list), given["from"], given["to"]
     need(sender != to, "a sealed conversation needs someone else in it")
     private(key)
@@ -246,17 +246,16 @@ def seal(key, signer, key_list, given, conversation=None):
 
     message = {"messageId": given.get("id", str(uuid4())), "contextId": context, "parts": [{"text": text}]}
     place = {"opens": {"kind": given.get("kind", "message")}}
-    if "task" in given:
-        task = next((t for t in tasks if t["id"] == given["task"]), None)
-        need(task, "the conversation has no such task")
-        need(task.get("history"), "the task has no messages. Read all of it")
+    if "after" in given:
+        history = signed.newest([task.get("history") or [] for task in tasks], given["after"])
+        task = next(task for task in tasks if task.get("history") is history)
         sides = (to, sender) if "state" in given else (sender, to)
         need(
             (signed.fact(task, "from"), signed.fact(task, "to")) == sides,
             "whoever opened a task adds to it without a state, and the other one answers it with a state",
         )
         after = [
-            signed.said(signed.fact(m, "from"), m["messageId"], signed.shown_text(m)) for m in task["history"]
+            signed.said(signed.fact(m, "from"), m["messageId"], signed.shown_text(m)) for m in history
         ]
         place = {"adds": {"task": task["id"], "after": after}}
         if "state" in given:

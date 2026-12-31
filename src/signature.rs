@@ -1094,10 +1094,13 @@ print(base64.urlsafe_b64encode(point + number.to_bytes(32, 'little')).decode().r
             (r#""text":"x""#, r#""text":"y","text":"x""#),
             ("true", "NaN"),
             ("true", "Infinity"),
+            ("true", "1e999"),
+            ("true", "\"\\ud800\""),
+            ("{\"tasks\"", "\u{feff}{\"tasks\""),
         ] {
             let twice = good.replace(from, to);
             let why = run(&line, &twice, at(1)).unwrap_err();
-            assert!(why.contains("twice") || from == "true", "{why}");
+            assert!(why.contains("twice") || !from.contains(':'), "{why}");
             python("check", &file, &twice).unwrap_err();
         }
     }

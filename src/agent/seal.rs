@@ -2,7 +2,7 @@
 
 use super::{
     check::{check, messages, more_pages, read_tasks},
-    fact, read_key,
+    fact, newest, read_key,
     sign::{Letter, state},
     write_key,
 };
@@ -26,7 +26,7 @@ use std::{
 /// Python says the same.
 const WHO: &str = "Only its members can open this conversation. There is no recovery key, for anyone, not even after something serious. This holds as long as the members keep to it: a member can show others what is in it, or seal it for someone else too, and nobody can check that. Whoever runs a member's model or holds its account can see what that member sees. The server still sees who writes to whom, when, and how much.";
 
-pub const NOT_ALL: &str = "the server says that there is more than this. Get all of the conversation: use `nextPageToken`, or a larger `pageSize`";
+pub const NOT_ALL: &str = "the server says that there is more than this. Get all of the conversation in one answer, with a larger `pageSize`";
 
 #[derive(Args)]
 pub struct Seal {
@@ -48,14 +48,15 @@ pub struct Seal {
     /// server gave it to you. Left out, it starts a new one.
     #[arg(long)]
     conversation: Option<PathBuf>,
-    /// The task in it that you add to or answer.
+    /// To add to a task in it or answer one: the id of the newest message that
+    /// you have read in that task, as `open` shows it.
     #[arg(long, requires = "conversation")]
-    task: Option<String>,
+    after: Option<String>,
     /// For an answer: the state you leave the task in, such as `TASK_STATE_COMPLETED`.
-    #[arg(long, requires = "task")]
+    #[arg(long, requires = "after")]
     state: Option<String>,
     /// The kind of message, for a new task.
-    #[arg(long, conflicts_with = "task")]
+    #[arg(long, conflicts_with = "after")]
     kind: Option<String>,
     /// An id you make up for this message.
     #[arg(long)]
@@ -272,27 +273,11 @@ impl Seal {
                     return Err(wrong(NOT_ALL.into()));
                 }
                 let (here, first) = continues(&list, &keys, &tasks, &both).map_err(wrong)?;
-                let task = match &self.task {
-                    None => None,
-                    Some(id) => {
-                        let number = tasks.iter().position(|t| t.id == *id);
-                        let number = number.ok_or_else(|| wrong(format!("no task {id} in it")))?;
-                        let task = tasks.swap_remove(number);
-                        if task.history.as_ref().is_none_or(Vec::is_empty) {
-                            return Err(wrong("the task has no messages. Read all of it".into()));
-                        }
-                        let side = |name| fact(task.metadata.as_ref(), name);
-                        let sides = (side("from"), side("to"));
-                        let (from, to) = match &self.state {
-                            None => (&self.from, &self.to),
-                            Some(_) => (&self.to, &self.from),
-                        };
-                        if (&sides.0, &sides.1) != (from, to) {
-                            return Err(wrong("whoever opened a task adds to it without a state, and the other one answers it with a state".into()));
-                        }
-                        Some(task)
-                    }
-                };
+                let task = self
+                    .after
+                    .as_ref()
+                    .map(|id| self.task_after(id, &mut tasks));
+                let task = task.transpose().map_err(wrong)?;
                 (here, Some(first), task)
             }
         };
@@ -318,6 +303,26 @@ impl Seal {
         };
         let news = list.sealing_news(&self.to, theirs, now);
         Ok((letter.body(&sealed, now), news))
+    }
+
+    /// The task whose newest message has this id, if it is ours to go on with.
+    fn task_after(&self, id: &str, tasks: &mut Vec<Task>) -> Result<Task, String> {
+        let has = |t: &Task| messages(t).iter().filter(|m| m.message_id == id).count();
+        if tasks.iter().map(has).sum::<usize>() != 1 {
+            return Err(format!("it needs exactly one message with the id {id}"));
+        }
+        let task = tasks.remove(tasks.iter().position(|t| has(t) == 1).unwrap_or_default());
+        newest(&task, id)?;
+        let sides = ["from", "to"].map(|name| fact(task.metadata.as_ref(), name));
+        let ours = match &self.state {
+            None => [&self.from, &self.to],
+            Some(_) => [&self.to, &self.from],
+        };
+        if sides.each_ref() == ours {
+            Ok(task)
+        } else {
+            Err("whoever opened a task adds to it without a state, and the other one answers it with a state".into())
+        }
     }
 }
 
@@ -362,8 +367,8 @@ fn continues(
 mod tests {
     use super::*;
     use crate::{
-        agent::tests::{Crew, DONE, json, python, run, run_script},
-        signature::sign,
+        agent::tests::{Crew, DONE, json, last_of, python, run, run_script},
+        signature::{self, EXTENSION, Place, Record, sign},
         tests::message,
     };
     use chrono::TimeDelta;
@@ -503,7 +508,7 @@ mod tests {
 
         // Bob has only Python and the `age` command.
         let back = json!({
-            "from": "bob", "to": "ann", "task": id,
+            "from": "bob", "to": "ann", "after": first["message"]["messageId"],
             "state": "TASK_STATE_COMPLETED", "text": "Rowed at dawn.",
         });
         let back = crew.python_seals(&back, Some(&crew.get(&all).await));
@@ -519,7 +524,7 @@ mod tests {
         assert_eq!(more["message"]["contextId"], json!(here));
         let sent = crew.send(200, &more).await["task"].clone();
         let id = sent["id"].as_str().unwrap();
-        let line = format!("--task {id} {DONE}");
+        let line = format!("--after {} {DONE}", text_of(&more["message"], "messageId"));
         let done = crew.go_on("bob", "ann", &crew.get(&all).await, &line, "Back by dawn.");
         crew.answer(200, id, &done).await;
         let add = json!({ "from": "ann", "to": "bob", "kind": "review", "id": "m5", "text": "One more dawn." });
@@ -567,12 +572,17 @@ mod tests {
             (&json!("opened"), &json!("Row \"west\"?"), &json!(WHO))
         );
         // To add to a task, and not to answer it.
-        let id = all["tasks"][0]["id"].as_str().unwrap();
-        let add = json!({ "from": "ann", "to": "bob", "task": id, "text": "Now." });
+        let add = json!({ "from": "ann", "to": "bob", "after": last_of(&all["tasks"][0]), "text": "Now." });
         crew.send(200, &crew.python_seals(&add, Some(&all)).unwrap())
             .await;
         let all = crew.get("/tasks").await;
-        let add = crew.go_on("ann", "bob", &all, &format!("--task {id}"), "Or later.");
+        let add = crew.go_on(
+            "ann",
+            "bob",
+            &all,
+            &format!("--after {}", last_of(&all["tasks"][0])),
+            "Or later.",
+        );
         crew.send(200, &add).await;
         assert_eq!(crew.seals("bob", &crew.get("/tasks").await), ["opened"; 3]);
     }
@@ -800,7 +810,9 @@ mod tests {
             "--conversation {}",
             crew.keep(&shown(&[("ann", "bob", &good)]))
         );
-        for (text, more) in [("", ""), ("x", "--task t0 --state TASK_STATE_CANCELED")] {
+        for (text, more) in [("", ""), ("x", "--state TASK_STATE_CANCELED")] {
+            let after = last_of(&json!({ "history": [good["message"]] }));
+            let more = more.replace("--state", &format!("--after {after} --state"));
             let line = crew.seal_line("bob", "ann", &format!("{line} {more}"));
             run(&line, text, Utc::now()).unwrap_err();
         }
@@ -812,22 +824,13 @@ mod tests {
             ("state", "done"),
         ] {
             let mut given = json!({
-                "from": "bob", "to": "ann", "task": "t0", "text": "x",
+                "from": "bob", "to": "ann", "after": good["message"]["messageId"], "text": "x",
                 "state": "TASK_STATE_COMPLETED",
             });
             given[name] = json!(value);
             let made = crew.python_seals(&given, Some(&all));
             assert_eq!(made.is_ok(), value == "\u{0}", "{name} {value}");
         }
-        // To add to a task, one must have read it.
-        let mut unread = shown(&[("ann", "bob", &good), ("ann", "bob", &good)]);
-        unread["tasks"][1]["history"] = json!([]);
-        let given = json!({ "from": "ann", "to": "bob", "task": "t1", "text": "x" });
-        let wrong = crew.python_seals(&given, Some(&unread)).unwrap_err();
-        assert!(wrong.contains("no messages"), "{wrong}");
-        let line = format!("--task t1 --conversation {}", crew.keep(&unread));
-        let wrong = run(&crew.seal_line("ann", "bob", &line), "x", Utc::now()).unwrap_err();
-        assert!(wrong.contains("no messages"), "{wrong}");
     }
 
     /// What a second reader found on 2026-12-31: the server shows a task twice,
@@ -837,17 +840,17 @@ mod tests {
     async fn a_yes_stays_with_its_question() {
         let crew = Crew::sealed().await;
         let first = crew.seal("bob", "ann", "", "May I sink the boat?");
-        let here = first["message"]["contextId"].as_str().unwrap().to_owned();
         let mut all = shown(&[("bob", "ann", &first)]);
-        let ask = "--task t0 --state TASK_STATE_INPUT_REQUIRED";
-        let back = crew.go_on("ann", "bob", &all, ask, "Are you serious?");
+        let after = |all: &Value| format!("--after {}", last_of(&all["tasks"][0]));
+        let ask = format!("{} --state TASK_STATE_INPUT_REQUIRED", after(&all));
+        let back = crew.go_on("ann", "bob", &all, &ask, "Are you serious?");
         let add = |all: &mut Value, from: &str, body: &Value| {
             let one = shown(&[(from, "x", body)])["tasks"][0]["history"][0].clone();
             all["tasks"][0]["history"].as_array_mut().unwrap().push(one);
         };
         add(&mut all, "ann", &back);
         all["tasks"][0]["status"]["state"] = json!("TASK_STATE_INPUT_REQUIRED");
-        let paint = crew.go_on("bob", "ann", &all, "--task t0", "No. May I paint it?");
+        let paint = crew.go_on("bob", "ann", &all, &after(&all), "No. May I paint it?");
         add(&mut all, "bob", &paint);
         assert_eq!(crew.seals("ann", &all), ["opened"; 3]);
 
@@ -859,14 +862,15 @@ mod tests {
             task["history"] = json!(some);
             task
         };
-        let refused = |all: &Value, task: &str, why: &str| {
+        let refused = |all: &Value, after: &Value, why: &str| {
+            let after = text_of(after, "messageId");
             let yes = json!({
-                "from": "ann", "to": "bob", "task": task,
+                "from": "ann", "to": "bob", "after": after,
                 "state": "TASK_STATE_COMPLETED", "text": "Yes, go ahead.",
             });
             let wrong = crew.python_seals(&yes, Some(all)).unwrap_err();
             assert!(wrong.contains(why), "{wrong}");
-            let line = format!("--conversation {} --task {task} {DONE}", crew.keep(all));
+            let line = format!("--conversation {} --after {after} {DONE}", crew.keep(all));
             let wrong = run(&crew.seal_line("ann", "bob", &line), "Yes.", Utc::now()).unwrap_err();
             assert!(wrong.contains(why), "{wrong}");
         };
@@ -879,7 +883,7 @@ mod tests {
                     .all(|r| r["signature"] == "failed" && r["seal"] == "failed")
             );
             assert!(crew.words(&twice).iter().all(|word| word == "failed"));
-            refused(&twice, "t0", "shows this task twice");
+            refused(&twice, &history[0], "shows this task twice");
         }
         // Once, and without what came first.
         let start = crew.seal("bob", "ann", "", "Hello.");
@@ -889,28 +893,86 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(shown(&[("x", "x", &start), ("bob", "ann", &more)])["tasks"][1].clone());
-        let late = crew.go_on("bob", "ann", &cut, "--task t1", "Or paint it?");
+        let late = crew.go_on(
+            "bob",
+            "ann",
+            &cut,
+            &format!("--after {}", last_of(&cut["tasks"][1])),
+            "Or paint it?",
+        );
         cut["tasks"][1]["history"] = shown(&[("bob", "ann", &late)])["tasks"][0]["history"].clone();
         let rows = crew.opened("ann", &cut);
         assert_eq!(
             (&rows[1]["seal"], &rows[1]["missing"]),
             (&json!("opened"), &json!(1))
         );
-        refused(&cut, "t1", "earlier messages");
+        refused(&cut, &late["message"], "earlier messages");
         // Whoever opened a task adds to it, and the other one answers it.
-        let line = format!("--conversation {} --task t0", crew.keep(&all));
+        let line = format!("--conversation {} {}", crew.keep(&all), after(&all));
         for (from, to, more) in [("ann", "bob", ""), ("bob", "ann", DONE)] {
             let line = crew.seal_line(from, to, &format!("{line} {more}"));
             let wrong = run(&line, "x", Utc::now()).unwrap_err();
             assert!(wrong.contains("whoever opened a task"), "{wrong}");
-            let mut given = json!({ "from": from, "to": to, "task": "t0", "text": "x" });
+            let mut given =
+                json!({ "from": from, "to": to, "after": last_of(&all["tasks"][0]), "text": "x" });
             if !more.is_empty() {
                 given["state"] = json!("TASK_STATE_COMPLETED");
             }
             let wrong = crew.python_seals(&given, Some(&all)).unwrap_err();
             assert!(wrong.contains("whoever opened a task"), "{wrong}");
         }
-        assert_eq!(here, all["tasks"][0]["contextId"]);
+        // What the reader had not read yet is named.
+        refused(&all, &history[0], "not the newest message");
+    }
+
+    /// What a third reader found on 2026-12-31: the id of a task is the server's
+    /// word. It can swap the ids of two tasks after someone has read them.
+    #[tokio::test]
+    async fn the_server_cannot_swap_two_questions() {
+        let crew = Crew::sealed().await;
+        let tidy = crew.seal("ann", "bob", "", "May I tidy the logs?");
+        let one = shown(&[("ann", "bob", &tidy)]);
+        let wipe = crew.go_on("ann", "bob", &one, "", "May I delete the backups?");
+        let all = shown(&[("ann", "bob", &tidy), ("ann", "bob", &wipe)]);
+        let mut swapped = all.clone();
+        swapped["tasks"][0]["id"] = json!("t1");
+        swapped["tasks"][1]["id"] = json!("t0");
+        let read = text_of(&tidy["message"], "messageId");
+        for (all, task) in [(&all, "t0"), (&swapped, "t1")] {
+            assert_eq!(crew.seals("bob", all), ["opened"; 2]);
+            let yes = json!({
+                "from": "bob", "to": "ann", "after": read,
+                "state": "TASK_STATE_COMPLETED", "text": "Yes, go on.",
+            });
+            let line = format!("--after {read} {DONE}");
+            for yes in [
+                crew.go_on("bob", "ann", all, &line, "Yes, go on."),
+                crew.python_seals(&yes, Some(all)).unwrap(),
+            ] {
+                assert_eq!(yes["message"]["taskId"], task);
+                let jws = text_of(&yes["message"]["metadata"], EXTENSION);
+                let (_, record): (_, Record) = signature::open(jws, "agora-message").unwrap();
+                let mut question = tidy["message"].clone();
+                question["metadata"] = json!({});
+                let question = serde_json::from_value(question).unwrap();
+                let place = Place::Answers {
+                    task: task.into(),
+                    after: vec![signature::read("ann", &question)],
+                    state: a2a::TaskState::Completed,
+                };
+                assert_eq!(record.place, place);
+            }
+        }
+        // Or it says so only in the messages.
+        let mut inside = all.clone();
+        inside["tasks"][0]["history"][0]["taskId"] = json!("t1");
+        assert_eq!(crew.seals("bob", &inside), ["failed", "failed"]);
+        assert_eq!(crew.words(&inside), ["failed", "signed"]);
+        // Two messages with one id: nobody knows which one was read.
+        let mut both = all.clone();
+        both["tasks"][1]["history"][0]["messageId"] = json!(read);
+        let line = format!("--conversation {} --after {read} {DONE}", crew.keep(&both));
+        run(&crew.seal_line("bob", "ann", &line), "Yes.", Utc::now()).unwrap_err();
     }
 
     /// Each message follows one start: that one, there, and between those two.
@@ -930,16 +992,19 @@ mod tests {
         list["sealing"]["cat"] = json!([json(&sealing, "")]);
         std::fs::write(crew.list(), list.to_string()).unwrap();
 
-        let start = Inside {
-            from: "ann".into(),
-            starts: Some(Starts {
-                members: members("ann", "bob"),
-                recovery: Recovery::None,
-            }),
-            follows: None,
-            text: "Row?".into(),
+        let starts = |text: &str| {
+            let inside = Inside {
+                from: "ann".into(),
+                starts: Some(Starts {
+                    members: members("ann", "bob"),
+                    recovery: Recovery::None,
+                }),
+                follows: None,
+                text: text.into(),
+            };
+            crew.craft("ann", "bob", &inside, &["ann", "bob"])
         };
-        let start = crew.craft("ann", "bob", &start, &["ann", "bob"]);
+        let start = starts("Row?");
         let text = start["message"]["parts"][0]["text"].as_str().unwrap();
         let name =
             name_of(&json!({ "from": "ann", "id": start["message"]["messageId"], "text": text }));
@@ -976,27 +1041,8 @@ mod tests {
             crew.seal_line(from, to, &format!("--conversation {}", crew.keep(all)))
         };
         let one = shown(&[("ann", "bob", &start)]);
-        let two = shown(&[
-            ("ann", "bob", &start),
-            (
-                "ann",
-                "bob",
-                &crew.craft(
-                    "ann",
-                    "bob",
-                    &Inside {
-                        from: "ann".into(),
-                        starts: Some(Starts {
-                            members: members("ann", "bob"),
-                            recovery: Recovery::None,
-                        }),
-                        follows: None,
-                        text: "Again?".into(),
-                    },
-                    &["ann", "bob"],
-                ),
-            ),
-        ]);
+        let again = starts("Again?");
+        let two = shown(&[("ann", "bob", &start), ("ann", "bob", &again)]);
         for (to, all) in [("cat", &one), ("bob", &two)] {
             let given = json!({ "from": "ann", "to": to, "text": "x" });
             let wrong = crew.python_seals(&given, Some(all)).unwrap_err();
@@ -1211,7 +1257,12 @@ mod tests {
             ("bob", json!({}), Some(&two), "one conversation"),
             ("bob", json!({}), Some(&open), "exactly one start"),
             ("bob", json!({}), Some(&json!({ "tasks": [] })), ""),
-            ("bob", json!({ "task": "t7" }), Some(&all), "no"),
+            (
+                "bob",
+                json!({ "after": "m7" }),
+                Some(&all),
+                "exactly one message",
+            ),
         ] {
             let mut change = more.clone();
             change["to"] = json!(to);
@@ -1220,8 +1271,8 @@ mod tests {
             let mut line = all.map_or(String::new(), |a| {
                 format!("--conversation {}", crew.keep(a))
             });
-            if let Some(task) = more["task"].as_str() {
-                line = format!("{line} --task {task}");
+            if let Some(id) = more["after"].as_str() {
+                line = format!("{line} --after {id}");
             }
             let wrong = run(&crew.seal_line("ann", to, &line), "x", Utc::now()).unwrap_err();
             assert!(wrong.contains(why), "{wrong}");

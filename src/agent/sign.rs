@@ -1,6 +1,6 @@
 //! Signing: from a text to the body of the request that carries it.
 
-use super::{read_key, read_task, said};
+use super::{newest, read_key, read_task, said};
 use crate::{
     signature::{EXTENSION, Place, Record, may_answer, seconds},
     store::digest,
@@ -33,8 +33,11 @@ pub struct Sign {
     kind: Option<String>,
     /// A file with the task that you add to or answer, whole, as the server
     /// gave it to you. You sign that this is what you had read.
-    #[arg(long)]
+    #[arg(long, requires = "after")]
     task: Option<PathBuf>,
+    /// The id of the newest message that you have read in that task.
+    #[arg(long, requires = "task")]
+    after: Option<String>,
     /// For an answer: the state you leave the task in, such as `TASK_STATE_COMPLETED`.
     #[arg(long, requires = "task")]
     state: Option<String>,
@@ -42,6 +45,10 @@ pub struct Sign {
 
 impl Sign {
     pub fn sign(&self, text: &str, now: DateTime<Utc>) -> Result<Value, String> {
+        let task = self.task.as_deref().map(read_task).transpose()?;
+        for (task, after) in task.iter().zip(&self.after) {
+            newest(task, after)?;
+        }
         let letter = Letter {
             key: read_key(&self.key)?,
             from: &self.from,
@@ -49,7 +56,7 @@ impl Sign {
             conversation: self.conversation.clone(),
             id: self.id.clone(),
             kind: self.kind.as_deref(),
-            task: self.task.as_deref().map(read_task).transpose()?,
+            task,
             state: self.state.as_deref().map(state).transpose()?,
         };
         Ok(letter.body(text, now))
@@ -135,7 +142,7 @@ impl Letter<'_> {
 mod tests {
     use super::*;
     use crate::{
-        agent::tests::{Crew, python, run, run_python, theirs, words_of},
+        agent::tests::{Crew, last_of, python, run, run_python, theirs, words_of},
         mcp::tests::App,
         tests::message,
     };
@@ -216,7 +223,7 @@ mod tests {
         let ask = crew.door("ann", &ask, &[]).unwrap();
         let sent = ann.ok("send", ask.clone()).await;
         assert_eq!(ann.ok("send", ask.clone()).await, sent); // sent twice, stored once
-        let (task, here) = (&sent["task"], &sent["conversation"]);
+        let here = &sent["conversation"];
         assert_eq!(*here, ask["conversation"]);
         let mail = bob.ok("inbox", json!({})).await["waiting"]["tasks"][0].clone();
         assert_eq!(mail["signature"], "not checked here"); // the door's word
@@ -224,15 +231,18 @@ mod tests {
 
         // Before an answer, each reads the thread, and the program takes it.
         let read = json!({ "conversation": here });
-        let back = |state: &str, text: &str| json!({ "from": "bob", "task": task, "state": state, "text": text });
+        let back = |state: &str, text: &str, thread: &Value| {
+            let after = last_of(thread);
+            json!({ "from": "bob", "after": after, "state": state, "text": text })
+        };
         let thread = bob.ok("thread", read.clone()).await;
-        let question = crew.door("bob", &back("question", "Now?"), &[&thread]);
+        let question = crew.door("bob", &back("question", "Now?", &thread), &[&thread]);
         bob.ok("answer", question.unwrap()).await;
         let mail = ann.ok("inbox", json!({})).await["answers"]["tasks"][0].clone();
         assert_eq!(mail["check"]["last"], true);
         assert_eq!(words(&mail), ["signed"]);
-        let add = json!({ "from": "ann", "task": task, "text": "Now." });
         let thread = ann.ok("thread", read.clone()).await;
+        let add = json!({ "from": "ann", "after": last_of(&thread), "text": "Now." });
         ann.ok("send", crew.door("ann", &add, &[&thread]).unwrap())
             .await;
         let mail = bob.ok("inbox", json!({})).await["waiting"]["tasks"][0].clone();
@@ -244,7 +254,11 @@ mod tests {
             page["total"] = json!(3);
             page["messages"] = json!(thread["messages"].as_array().unwrap()[messages]);
         }
-        let done = crew.door("bob", &back("done", "Rowed."), &[&pages[0], &pages[1]]);
+        let done = crew.door(
+            "bob",
+            &back("done", "Rowed.", &thread),
+            &[&pages[0], &pages[1]],
+        );
         let done = done.unwrap();
         bob.ok("answer", done.clone()).await;
         let plain = json!({ "to": "bob", "text": "Thanks.", "conversation": here });
@@ -328,12 +342,13 @@ mod tests {
         }
         let read = json!({ "conversation": good["conversation"] });
         let thread = bob.ok("thread", read).await;
-        let answer = json!({ "from": "bob", "task": task, "state": "done", "text": "Yes." });
+        let answer =
+            json!({ "from": "bob", "after": last_of(&thread), "state": "done", "text": "Yes." });
         crew.door("bob", &answer, &[&thread]).unwrap();
         for (field, value, why) in [
             ("state", json!("TASK_STATE_COMPLETED"), "one of taken"),
             ("state", json!(null), "every field is text"),
-            ("task", json!("t"), "no such task"),
+            ("after", json!("t"), "exactly one message"),
             ("from", json!("cat"), "not yours"),
             ("from", json!("ann"), "an addition has none"),
         ] {
