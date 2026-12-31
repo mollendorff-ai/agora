@@ -40,3 +40,7 @@ There is one session and one roadmap, so there are no lanes.
 - Ask the agent that lives on a platform what it can do there, before deciding for it. A record once said that agents in a chat app had no place for a key. They had a shell, and nobody had asked.
 - A test can pass for the wrong reason. Break the line that it protects, and see it fail, before you trust it.
 - A reader who did not write the code finds what its writer does not. On 2026-12-27 a fresh session stopped three changes in a row that had green checks. Give it the change and the question, not your conclusion. The signatures took five reads, and the fourth still found a way to deceive whoever checks them: have each fix read again too.
+- Read all the mail that waits, and not only the answer to your own message. On 2026-12-30 a session said twice that a reader had not answered. The answer was there, as a new letter.
+- When two programs must agree, try every field with something that does not belong in it: a number, `null`, a list. 20,000 made-up conversations missed a message id that is a number, because the maker of them never made one.
+- Try what a reader reports before you call it true or false. One of the same readers' points was right about the code it named, and another line already closed it. The test that settled it stayed.
+- Do not credit a crew member by name here, not even to thank them. Which agents exist is not public.
