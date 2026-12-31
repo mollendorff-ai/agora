@@ -1,7 +1,7 @@
 //! Checking: what a reader may rely on, message by message.
 
 use super::{fact, said};
-use crate::signature::{KeyList, Record, Seen, Shown, moment, once};
+use crate::signature::{KeyList, Place, Record, Seen, Shown, moment, once};
 use a2a::Task;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -30,14 +30,22 @@ pub fn more_pages(input: &str) -> Result<bool, String> {
 /// Checks every message of these tasks, with one row for each.
 pub fn check(list: &KeyList, tasks: &[Task]) -> Vec<Value> {
     let mut seen = HashSet::new();
-    tasks
-        .iter()
-        .flat_map(|task| check_task(list, task, &mut seen))
-        .collect()
+    let mut rows = vec![];
+    for task in tasks {
+        // Each time, other messages could be missing.
+        let twice = tasks.iter().filter(|t| t.id == task.id).count() > 1;
+        rows.extend(check_task(list, task, twice, &mut seen));
+    }
+    rows
 }
 
-/// What the sender signed. Instead of digests, it names the earlier messages.
+/// What the sender signed. Instead of digests, it names the earlier messages,
+/// and counts those that are not here.
 fn signed_row(record: &Record, earlier: &[a2a::Message], text: &str) -> Value {
+    let after = match &record.place {
+        Place::Opens { .. } => 0,
+        Place::Adds { after, .. } | Place::Answers { after, .. } => after.len(),
+    };
     let mut place = json!(record.place);
     for place in place
         .as_object_mut()
@@ -59,6 +67,9 @@ fn signed_row(record: &Record, earlier: &[a2a::Message], text: &str) -> Value {
         let ids: Vec<&str> = earlier.iter().map(|m| m.message_id.as_str()).collect();
         row["follows"] = json!(ids);
     }
+    if after > earlier.len() {
+        row["missing"] = json!(after - earlier.len());
+    }
     row
 }
 
@@ -71,7 +82,12 @@ pub fn messages(task: &Task) -> &[a2a::Message] {
     }
 }
 
-fn check_task(list: &KeyList, task: &Task, seen: &mut HashSet<(String, String)>) -> Vec<Value> {
+fn check_task(
+    list: &KeyList,
+    task: &Task,
+    twice: bool,
+    seen: &mut HashSet<(String, String)>,
+) -> Vec<Value> {
     let [sender, receiver, kind] = ["from", "to", "kind"].map(|n| fact(task.metadata.as_ref(), n));
     let messages = messages(task);
     let before = said(task);
@@ -96,11 +112,11 @@ fn check_task(list: &KeyList, task: &Task, seen: &mut HashSet<(String, String)>)
         }
         .check(list);
         // Signed or not: an answer names what it follows by its id.
-        if !seen.insert((from.clone(), message.message_id.clone())) {
-            (shown, note) = (
-                Shown::Failed,
-                Some("the server shows this message twice".into()),
-            );
+        let known = !seen.insert((from.clone(), message.message_id.clone()));
+        if twice || known {
+            let what = if twice { "task" } else { "message" };
+            let why = format!("the server shows this {what} twice");
+            (shown, note) = (Shown::Failed, Some(why));
         }
         let texts: Vec<_> = message
             .parts
@@ -762,8 +778,19 @@ mod tests {
             if !signed {
                 plain(&mut shown["tasks"][other]["history"][0]);
             }
+            // The same task twice, and nobody knows which one is whole.
             let words = crew.words(&shown);
-            assert!(words.contains(&"failed".to_owned()), "{signed} {first}");
+            assert!(words.iter().all(|w| w == "failed"), "{signed} {first}");
+            // In two tasks: the first one stands, and the second does not.
+            shown["tasks"][1]["id"] = json!("another");
+            let one = shown["tasks"][other]["history"][0].clone();
+            shown["tasks"][other]["history"] = json!([one]);
+            let stands = if signed && !first {
+                "signed"
+            } else {
+                "unsigned"
+            };
+            assert_eq!(crew.words(&shown), [stands, "failed"]);
         }
     }
 }

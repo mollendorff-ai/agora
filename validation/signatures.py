@@ -355,7 +355,8 @@ def check_agents(agents):
 
 
 def fact(thing, name):
-    return (thing.get("metadata") or {}).get(f"agora.{name}", "")
+    value = (thing.get("metadata") or {}).get(f"agora.{name}")
+    return value if isinstance(value, str) else ""
 
 
 def news(agent, key, at):
@@ -528,14 +529,16 @@ def listed(given):
     elif "signature" in given:
         yield from_door, ({"messages": [given]}, 0)
     else:
-        for task in given.get("tasks", [given.get("task", given)]):
+        tasks = given.get("tasks", [given.get("task", given)])
+        ids = [task["id"] for task in tasks]
+        for task in tasks:
             answer = task["status"].get("message")
             messages = task.get("history") or ([answer] if answer else [])
             for number in range(len(messages)):
-                yield from_a2a, (task, messages, number)
+                yield from_a2a, (task, messages, number), ids.count(task["id"]) > 1
 
 
-def row(agents, seen, read, where):
+def row(agents, seen, read, where, twice=False):
     """What a reader may rely on, for one message."""
     out, notes, more = {"signature": "failed"}, [], []
     try:
@@ -549,6 +552,7 @@ def row(agents, seen, read, where):
             "id": message["messageId"],
             "text": shown_text(message),
         }
+        need(not twice, "the server shows this task twice")  # each time, others could be missing
         name = (sender, message["messageId"])
         need(name not in seen, "the server shows two messages with this id")
         seen.add(name)
@@ -557,10 +561,13 @@ def row(agents, seen, read, where):
         if record:  # only what the sender signed, and no word of the server's
             at = time(record["at"]).astimezone(UTC).isoformat().replace("+00:00", "Z")
             [(place, facts)] = record["place"].items()
+            missing = len(facts.get("after", [])) - len(before)
             facts = {name: value for name, value in facts.items() if name != "after"}
             out = record | {"at": at, "text": out["text"], "place": {place: facts}}
             if before:  # instead of digests, the messages that they stand for
                 out["follows"] = [b[0] for b in before]
+            if missing > 0:
+                out["missing"] = missing
         out["signature"] = word
     except (Wrong, ValueError) as error:
         notes = [str(error)]

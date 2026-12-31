@@ -153,27 +153,18 @@ def more_pages(given):
     return given.get("nextPageToken") not in (None, "")
 
 
-def told(tasks, messages):
-    """Every conversation that the server names for each message: in the message, and in each task
-    that has the id of its task. An honest server names one."""
-    of_task = {}
-    for task in tasks:
-        of_task.setdefault(task["id"], set()).add(task["contextId"])
-    names = [of_task[task["id"]] | ({m.get("contextId")} - {None}) for task, m in messages]
-    need(all(isinstance(name, str) for each in names for name in each), "a conversation's id is text")
-    return names
-
-
 def opened(agents, key, given):
     """Every message as `signatures.py check` has it, with the sealed ones open."""
     seen, tasks = set(), tasks_of(given)
     listed = list(signed.listed({"tasks": tasks}))
     rows = [signed.row(agents, seen, *each) for each in listed]
     names = [name_of(row) for row in rows]
-    messages = [(task, history[number]) for _, (task, history, number) in listed]
+    messages = [(task, history[number]) for _, (task, history, number), _ in listed]
     is_sealed = [row["text"].startswith(BEGIN) for row in rows]
     # Whether it opens or not: where a sealed text is, nothing may be in the open.
-    where = told(tasks, messages)
+    # An honest server names one conversation, in the message and in its task.
+    where = [{task["contextId"], message.get("contextId")} - {None} for task, message in messages]
+    need(all(isinstance(name, str) for each in where for name in each), "a conversation's id is text")
     closed = {name for each, yes in zip(where, is_sealed) if yes for name in each}
     inside, starts = [], []
     for row, name, yes in zip(rows, names, is_sealed):
@@ -193,6 +184,8 @@ def opened(agents, key, given):
             why = "it is not sealed, and its conversation is. The server can read it"
         elif len(context) > 1:
             why = "the server names more than one conversation for it"
+        elif row["signature"] == "failed":
+            why = "its signature does not hold"
         row.setdefault("conversation", task["contextId"])  # the server's word
         if why:
             row["seal"] = "failed"
@@ -218,6 +211,8 @@ def continues(agents, key, tasks, both):
     rows, names = opened(agents, key, {"tasks": tasks})
     for row in bad(rows):
         raise Wrong(f"do not add to this. Message {row['id']} fails: {row['note']}")
+    late = next((row for row in rows if "missing" in row), None)  # what was the question?
+    need(not late, f"earlier messages than {late and late['id']} are not here. Get all of the conversation")
     starts = [name for row, name in zip(rows, names) if row.get("starts", {}).get("members") == both]
     need(len(starts) == 1, "it needs exactly one start of a sealed conversation between you two")
     return tasks[0]["contextId"], starts[0]
@@ -255,6 +250,11 @@ def seal(key, signer, key_list, given, conversation=None):
         task = next((t for t in tasks if t["id"] == given["task"]), None)
         need(task, "the conversation has no such task")
         need(task.get("history"), "the task has no messages. Read all of it")
+        sides = (to, sender) if "state" in given else (sender, to)
+        need(
+            (signed.fact(task, "from"), signed.fact(task, "to")) == sides,
+            "whoever opened a task adds to it without a state, and the other one answers it with a state",
+        )
         after = [
             signed.said(signed.fact(m, "from"), m["messageId"], signed.shown_text(m)) for m in task["history"]
         ]

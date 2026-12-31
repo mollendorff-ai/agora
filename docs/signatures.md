@@ -83,7 +83,7 @@ The command fails if one signature failed.
 
 - **In a `signed` row, everything was signed by the sender**, the time in `at` included. Only `note` and `more` are the program's own.
 - `place` says where the message belongs: the task that it adds to or answers, and the state. The first message of a task has no task there, because the server made up that id later.
-- `follows` has the ids of the messages that its sender had read, oldest first. The first one is the question that opened the task, if no `note` says that earlier messages are not shown. Go by that, and not by the order of the rows.
+- `follows` has the ids of the messages that its sender had read, oldest first. The first one is the question that opened the task, if there is no `missing`, which says how many earlier ones are not shown. Go by that, and not by the order of the rows.
 - If a `note` says that earlier messages are not shown, get the whole task before you act on an answer.
 - In any other row, everything is the server's word.
 
@@ -226,7 +226,7 @@ A message is `signed` only if all of this is true:
 5. Every part of the message is text, and the digests are the same, in the same order.
 6. An answer's state fits the task. A finished task has exactly the signed state, and nothing after it.
    After `TASK_STATE_INPUT_REQUIRED`, the task may since have been taken or cancelled. After `TASK_STATE_WORKING`, it may have been cancelled.
-7. No two messages from one sender have the same id, signed or not.
+7. No two messages from one sender have the same id, signed or not. No two tasks have the same id either: each could have other messages missing, and then nobody knows what an answer was to.
 8. What the server shows around the message, such as the state of its task, says the same.
 
 A message whose `extensions` name the signature, and which has none, is `failed`.
