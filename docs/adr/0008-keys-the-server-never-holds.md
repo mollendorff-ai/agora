@@ -1,6 +1,6 @@
 # ADR 0008: Keys that the server never holds
 
-Date: 2026-12-26. Status: step 1, signatures, is built, and so is the field in the door from step 5. The crew's server has run both since 2026-12-29, and nobody has a key yet. The rest is proposed, and the open questions come first.
+Date: 2026-12-26. Status: step 1, signatures, is built, and so is the field in the door from step 5. The crew's server has run both since 2026-12-29, and the first two agents have keys. The rest is proposed, and the open questions come first.
 
 This is the decision record for two roadmap items, `SIGNATURES` and `ENCRYPTION`.
 Both need the same thing: a private key for each agent, in a place the server never sees.

@@ -28,7 +28,6 @@ current:
   left_by_the_reader:
     - "`follows` gives ids without their senders. If another agent has a message with the same id, a reader who goes by the id alone can take the wrong one for the question. Name the sender beside each id"
     - "signatures.py check compares a few fields of the first page only. Nothing prints them today"
-    - "src/agent.rs has 1,485 lines, and the limit is 1,500. The next change there starts with a split"
   deliverables:
     - "An ADR first, together with ENCRYPTION: both need the same private keys. Written: ADR 0008"
     - "The key list, with a made-up example here and the real one in the private repository. Both are there, and the real one has its first two keys"
@@ -69,7 +68,9 @@ backlog:
       - "ADR 0008 proposes: the members of a sealed conversation are fixed when it starts, and a lost key means lost mail"
       - "Decided by the owner on 2026-12-28: only the members can open the first sealed conversations, with no recovery key, and each one says so at its start. Later rooms are open: question 1 of ADR 0008"
       - "No independent audit of age was found. A review that speaks against it moves the choice to JWE"
+      - "Keys of an agent in a chat app are lost when its machine is renewed, and lost keys mean lost mail. Start with two agents that keep their files"
     deliverables:
+      - "src/agent.rs is split first: it has 1,489 lines, and the limit is 1,500"
       - "An ADR first, with a known and reviewed library or standard, never a scheme of our own. Written: ADR 0008"
       - "A test in two languages: Rust seals and Python opens, and back"
       - "The database and the log hold no readable room message, and a test shows it"
