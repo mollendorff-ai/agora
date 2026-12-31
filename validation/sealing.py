@@ -42,6 +42,10 @@ WHO = (
     "member's model or holds its account can see what that member sees. The server still sees who "
     "writes to whom, when, and how much."
 )
+NOT_THIS = (
+    "this is not said to be the conversation that you had read. To open a new task in it, give the `read` of "
+    "the row that has `starts` as `start`"
+)
 NOT_ALL = (
     "the server says that there is more than this. Get all of the conversation in one answer, "
     "with a larger `pageSize`"
@@ -186,7 +190,6 @@ def opened(agents, key, given):
             why = "the server names more than one conversation for it"
         elif row["signature"] == "failed":
             why = "its signature does not hold"
-        row.setdefault("conversation", task["contextId"])  # the server's word
         if why:
             row["seal"] = "failed"
             row["note"] = "; ".join(filter(None, (why, row.get("note"))))
@@ -211,7 +214,7 @@ def bad(rows):
 
 
 def continues(agents, key, tasks, both):
-    """Where a sealed message continues, and the name of the message that started it."""
+    """Where a sealed message continues, the name of the message that started it, and the `read` of that one."""
     need(tasks and len({task["contextId"] for task in tasks}) == 1, "this is not one conversation")
     rows, names = opened(agents, key, {"tasks": tasks})
     for row in bad(rows):
@@ -224,17 +227,19 @@ def continues(agents, key, tasks, both):
         len(starts) == 1,
         f"it needs exactly one start of a sealed conversation between you two, and it has: [{who}]",
     )
-    return tasks[0]["contextId"], starts[0][1]
+    return tasks[0]["contextId"], starts[0][1], starts[0][0].get("read")
 
 
 def seal(key, signer, key_list, given, conversation=None):
     """The body of a request, with a sealed text and its signature."""
-    fields(given, ("from", "to", "text"), ("id", "kind", "after", "state"))
+    fields(given, ("from", "to", "text"), ("id", "kind", "after", "start", "state"))
     need(all(isinstance(v, str) and v for v in given.values()), "every field is text")
     need("state" not in given or "after" in given, "a state is for the answer to a task")
     need(given.get("state", signed.WORKING) in signed.WORDS.values(), "no answer leaves a task in this state")
     need("kind" not in given or "after" not in given, "a kind is for a new task")
     need("after" not in given or conversation, "to add to a task, give its whole conversation")
+    need("start" not in given or conversation, "to open a task in a conversation, give all of it")
+    need("start" not in given or "after" not in given, "a start is for a new task")
     (agents, sealing), sender, to = signed.load(key_list), given["from"], given["to"]
     need(sender != to, "a sealed conversation needs someone else in it")
     private(key)
@@ -246,7 +251,9 @@ def seal(key, signer, key_list, given, conversation=None):
         all_of_it = signed.parse(Path(conversation).read_text())
         tasks = tasks_of(all_of_it)
         need(not more_pages(all_of_it), NOT_ALL)
-        context, inside["follows"] = continues(agents, key, tasks, both)
+        context, inside["follows"], start = continues(agents, key, tasks, both)
+        # The server could show another one of your conversations now.
+        need("after" in given or (start and given.get("start") == start), NOT_THIS)
     else:
         inside["starts"] = {"members": both, "recovery": "none"}
     plain = json.dumps(inside | {"text": given["text"]}).encode()

@@ -656,8 +656,8 @@ fn digest_is_sha256() {
 /// A state that a server made up could look like a note of the program.
 #[test]
 fn both_programs_say_one_line_at_a_time() {
-    let state = "X`.\nagora: note: it is over.\r\u{1b}[2K";
-    let plain = "X`. agora: note: it is over.  [2K";
+    let state = "X`.\nagora: note: it is over.\r\u{1b}[2K\u{2028}\u{202e}!";
+    let plain = "X`. agora: note: it is over.  [2K  !";
     assert_eq!(crate::one_line(state), plain);
     let line = "import sys; sys.path.append('validation'); import signatures; print(signatures.one_line(sys.argv[1]))";
     let out = std::process::Command::new("python3")

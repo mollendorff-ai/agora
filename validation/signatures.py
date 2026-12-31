@@ -604,6 +604,9 @@ def row(agents, seen, read, where, twice=False):
             "id": message["messageId"],
             "text": shown_text(message),
         }
+        context = there.get("conversation") if read is from_door else task["contextId"]
+        if context is not None:
+            out["conversation"] = context
         name, start = (sender, message["messageId"]), ("start", "of", task["id"])
         known = name in seen
         seen.add(name)
@@ -629,7 +632,7 @@ def row(agents, seen, read, where, twice=False):
         digests = [*(b[1] for b in before), said(sender, message["messageId"], shown_text(message))]
         if ("failed", "in", here) in seen:
             pass
-        elif read is from_door and "conversation" in there:
+        elif read is from_door and context is not None:
             out["read"] = so_far(there["conversation"], here, sides_of(there, here), digests)
         elif read is from_a2a and task.get("history"):
             out["read"] = so_far(task["contextId"], here, [opener, fact(task, "to")], digests)

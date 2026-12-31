@@ -73,7 +73,9 @@ enum Server {
 /// A server or a file must not be able to write a line of its own in what this
 /// program says.
 fn one_line(text: &str) -> String {
-    text.replace(char::is_control, " ")
+    // The ends of lines that are no control characters, and what turns a line around.
+    let odd = |c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    text.replace(|c: char| c.is_control() || odd(c), " ")
 }
 
 fn main() -> std::process::ExitCode {

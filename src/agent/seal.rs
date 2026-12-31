@@ -26,6 +26,8 @@ use std::{
 /// Python says the same.
 const WHO: &str = "Only its members can open this conversation. There is no recovery key, for anyone, not even after something serious. This holds as long as the members keep to it: a member can show others what is in it, or seal it for someone else too, and nobody can check that. Whoever runs a member's model or holds its account can see what that member sees. The server still sees who writes to whom, when, and how much.";
 
+const NOT_THIS: &str = "this is not said to be the conversation that you had read. To open a new task in it, give the `read` of the row that has `starts` as `start`";
+
 pub const NOT_ALL: &str = "the server says that there is more than this. Get all of the conversation in one answer, with a larger `pageSize`";
 
 #[derive(Args)]
@@ -52,6 +54,9 @@ pub struct Seal {
     /// `read` in its last row from `open`.
     #[arg(long, requires = "conversation")]
     after: Option<String>,
+    /// To open a new task in it: `read` in the row from `open` that has `starts`.
+    #[arg(long, requires = "conversation", conflicts_with = "after")]
+    start: Option<String>,
     /// For an answer: the state you leave the task in, such as `TASK_STATE_COMPLETED`.
     #[arg(long, requires = "after")]
     state: Option<String>,
@@ -181,10 +186,7 @@ pub fn open(list: &KeyList, keys: &[Identity], tasks: &[Task]) -> Vec<Value> {
         .filter(|(_, opened)| opened.is_some())
         .flat_map(|(names, _)| names.iter().copied())
         .collect();
-    let here = tasks
-        .iter()
-        .flat_map(|task| messages(task).iter().map(|_| &task.context_id));
-    for (((row, opened), names), here) in rows.iter_mut().zip(opened).zip(&told).zip(here) {
+    for ((row, opened), names) in rows.iter_mut().zip(opened).zip(&told) {
         let in_the_open = opened.is_none();
         let held = held(row, opened, &starts).and_then(|inside| {
             if inside.is_none() && !names.is_disjoint(&sealed) {
@@ -197,9 +199,6 @@ pub fn open(list: &KeyList, keys: &[Identity], tasks: &[Task]) -> Vec<Value> {
                 Ok(inside)
             }
         });
-        if row["conversation"].is_null() {
-            row["conversation"] = json!(here); // the server's word
-        }
         match held {
             Ok(None) => row["seal"] = "not sealed".into(),
             Ok(Some(inside)) => {
@@ -283,7 +282,11 @@ impl Seal {
                 if more_pages(&read)? {
                     return Err(wrong(NOT_ALL.into()));
                 }
-                let (here, first) = continues(&list, &keys, &tasks, &both).map_err(wrong)?;
+                let [here, first, start] = continues(&list, &keys, &tasks, &both).map_err(wrong)?;
+                // The server could show another one of your conversations now.
+                if self.after.is_none() && (start.is_empty() || self.start != Some(start)) {
+                    return Err(wrong(NOT_THIS.into()));
+                }
                 let task = self
                     .after
                     .as_ref()
@@ -332,14 +335,14 @@ impl Seal {
     }
 }
 
-/// Where a sealed message continues, and the name of the message that started
-/// it. Everything that is already there must hold.
+/// Where a sealed message continues, the name of the message that started it,
+/// and the `read` of that message. Everything that is already there must hold.
 fn continues(
     list: &KeyList,
     keys: &[Identity],
     tasks: &[Task],
     both: &[String],
-) -> Result<(String, String), String> {
+) -> Result<[String; 3], String> {
     let here = tasks.first().map(|t| &t.context_id).ok_or("it is empty")?;
     if tasks.iter().any(|t| t.context_id != *here) {
         return Err("it holds more than one conversation".into());
@@ -364,8 +367,8 @@ fn continues(
         .filter(|(row, _)| row["starts"]["members"] == json!(both))
         .map(|(row, sealed)| (row, name_of(sealed)))
         .collect();
-    if let [(_, first)] = starts.as_slice() {
-        return Ok((here.clone(), first.clone()));
+    if let [(row, first)] = starts.as_slice() {
+        return Ok([here, first, text_of(row, "read")].map(str::to_owned));
     }
     let who =
         |(row, _): &(&Value, String)| format!("{:?} from {}", text_of(row, "id"), row["from"]);
@@ -396,9 +399,25 @@ mod tests {
         fn seal_line(&self, from: &str, to: &str, more: &str) -> String {
             let (key, list) = (self.file(from).display().to_string(), self.list());
             let list = list.display();
+            let start = if more.contains("--conversation") && !more.contains("--after") {
+                format!("--start {}", self.start_of(from))
+            } else {
+                String::new()
+            };
             format!(
-                "seal --key {key} --seal-key {key}.seal --key-list {list} --from {from} --to {to} {more}"
+                "seal --key {key} --seal-key {key}.seal --key-list {list} --from {from} --to {to} {more} {start}"
             )
+        }
+
+        /// The start of the conversation that is kept, as `who` had read it.
+        fn start_of(&self, who: &str) -> String {
+            let (key, list) = (self.file(who).display().to_string(), self.list());
+            let line = format!("open --seal-key {key}.seal --key-list {}", list.display());
+            let all = std::fs::read_to_string(self.file("all")).unwrap();
+            let rows = run(&line, &all, Utc::now()).map_or("[]".into(), |(rows, ..)| rows);
+            let rows: Vec<Value> = serde_json::from_str(&rows).unwrap();
+            let start = rows.iter().find(|row| row.get("starts").is_some());
+            start.map_or("x", |row| text_of(row, "read")).to_owned()
         }
 
         fn seal(&self, from: &str, to: &str, more: &str, text: &str) -> Value {
@@ -425,6 +444,10 @@ mod tests {
                 self.list(),
             ];
             files.extend(all.map(|all| PathBuf::from(self.keep(all))));
+            let mut given = given.clone();
+            if all.is_some() && given.get("after").is_none() && given.get("start").is_none() {
+                given["start"] = json!(self.start_of(from));
+            }
             let files: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
             let (good, out, wrong) = run_script(PYTHON, "seal", &files, &given.to_string());
             if good {
@@ -1028,6 +1051,60 @@ mod tests {
             crew.python_seals(&yes, Some(&both)).unwrap(),
         ] {
             assert_eq!(yes["message"]["taskId"], "t0");
+        }
+    }
+
+    /// A new task in a conversation answers nothing, so it must say which
+    /// conversation its writer had read. The server could show another one.
+    #[tokio::test]
+    async fn a_new_task_stays_in_its_conversation() {
+        let crew = Crew::sealed().await;
+        let [tidy, wipe] = ["May I tidy the logs?", "May I delete the backups?"]
+            .map(|text| shown(&[("bob", "ann", &crew.seal("bob", "ann", "", text))]));
+        let read = crew.opened("ann", &tidy)[0]["read"].clone();
+        let yes = json!({ "from": "ann", "to": "bob", "start": read, "text": "Yes to that." });
+        let both = |yes: &Value, all: &Value| {
+            let start = yes["start"].as_str();
+            let start = start.map_or(String::new(), |start| format!("--start={start}"));
+            let line = format!("--conversation {} {start} --after", crew.keep(all));
+            let line = crew.seal_line("ann", "bob", &line).replace("--after", "");
+            let ours = run(&line, "Yes to that.", Utc::now());
+            let ours = ours.map(|(body, ..)| serde_json::from_str(&body).unwrap());
+            let files = ["ann.seal", "ann", "list", "all"].map(|name| crew.file(name));
+            let files = files.each_ref().map(PathBuf::as_path);
+            let (good, out, wrong) = run_script(PYTHON, "seal", &files, &yes.to_string());
+            let theirs = if good {
+                Ok(serde_json::from_str::<Value>(&out).unwrap())
+            } else {
+                Err(wrong)
+            };
+            [ours, theirs]
+        };
+        for body in both(&yes, &tidy) {
+            let here = &body.unwrap()["message"]["contextId"];
+            assert_eq!(*here, tidy["tasks"][0]["contextId"]);
+        }
+        let mut unread = tidy.clone(); // its start has no `read`
+        let first = unread["tasks"][0]["history"][0].take();
+        unread["tasks"][0]["history"] = json!([]);
+        unread["tasks"][0]["status"]["message"] = first;
+        assert_eq!(crew.seals("ann", &unread), ["opened"]);
+        let [mut none, mut empty] = [yes.clone(), yes.clone()];
+        none.as_object_mut().unwrap().remove("start");
+        empty["start"] = json!("");
+        for (yes, all) in [
+            (&yes, &wipe),
+            (&none, &tidy),
+            (&none, &unread),
+            (&empty, &unread),
+        ] {
+            for body in both(yes, all) {
+                let why = body.unwrap_err();
+                assert!(
+                    why.contains("you had read") || why.contains("is text"),
+                    "{why}"
+                );
+            }
         }
     }
 

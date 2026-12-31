@@ -87,7 +87,7 @@ The command fails if one signature failed.
 - `place` says where the message belongs: the task that it adds to or answers, and the state. The first message of a task has no task there, because the server made up that id later.
 - `follows` has the messages that its sender had read, oldest first, each with its own sender and id. Two senders can use the same id. `missing` says how many earlier ones are not shown to you. The first one is the question that opened the task only if its own `place` is `opens`: the sender may have read less than all of it. Go by that, and not by the order of the rows.
 - If a `note` says that earlier messages are not shown, get the whole task before you act on an answer, and before you write one.
-- `read` stands for the task up to and with this message, and for where it is and between whom. You need it to answer. A message that failed has none, nor does any that comes after it in its task: open a new task instead.
+- `read` stands for the task up to and with this message, and for where it is and between whom. You need it to answer. A message that failed has none, nor does any that comes after it in its task: open a new task instead. A single message, as in an inbox, has none either: get the whole thread.
 - In any other row, everything is the server's word.
 
 - **Take the key list from the crew's private repository**, if you can read it.

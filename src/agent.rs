@@ -57,7 +57,7 @@ pub enum Own {
     },
     /// Seal the text on standard input for one agent and yourself, and sign it.
     /// Prints the body of the request to send.
-    Seal(seal::Seal),
+    Seal(Box<seal::Seal>),
     /// Open a sealed conversation, whole, on standard input. Checks its
     /// signatures and its seals.
     Open {
@@ -516,6 +516,30 @@ pub mod tests {
     }
 
     #[test]
+    fn a_file_is_one_thing_for_both_programs() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("list");
+        std::fs::write(&list, r#"{"agents":{}}"#).unwrap();
+        let check = format!("check --key-list {}", list.display());
+        // Two programs could each read another part of these.
+        for two in [
+            r#"{"tasks":[],"history":[]}"#,
+            r#"{"task":{},"tasks":[]}"#,
+            r#"{"messages":[],"task":{}}"#,
+            r#"{"messages":[],"tasks":[]}"#,
+            r#"{"signature":"signed","history":[]}"#,
+            r#"{"messages":[],"status":{}}"#,
+            r#"{"tasks":[],"status":{}}"#,
+        ] {
+            let ours = run(&check, two, Utc::now()).unwrap_err();
+            let theirs = python("check", &list, two).unwrap_err();
+            for why in [ours, theirs] {
+                assert!(why.contains("more than one of"), "{two} {why}");
+            }
+        }
+    }
+
+    #[test]
     fn mistakes_are_named() {
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name).display().to_string();
@@ -594,21 +618,6 @@ pub mod tests {
         std::fs::write(at("list"), r#"{"agents":{}}"#).unwrap();
         let check = format!("check --key-list {}", at("list"));
         no(&check, "not a task");
-        // Two programs could each read another part of these.
-        for two in [
-            r#"{"tasks":[],"history":[]}"#,
-            r#"{"task":{},"tasks":[]}"#,
-            r#"{"messages":[],"task":{}}"#,
-            r#"{"messages":[],"tasks":[]}"#,
-            r#"{"signature":"signed","history":[]}"#,
-            r#"{"messages":[],"status":{}}"#,
-        ] {
-            let ours = run(&check, two, Utc::now()).unwrap_err();
-            let theirs = python("check", &dir.path().join("list"), two).unwrap_err();
-            for why in [ours, theirs] {
-                assert!(why.contains("more than one of"), "{two} {why}");
-            }
-        }
         for input in ["{}", r#"{"tasks":7}"#] {
             run(&check, input, Utc::now()).unwrap_err();
         }

@@ -156,6 +156,7 @@ fn check_task(
             None => json!({
                 "from": from,
                 "to": [to],
+                "conversation": task.context_id,
                 "task": task.id,
                 "id": message.message_id,
                 "at": at,
