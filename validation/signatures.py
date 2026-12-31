@@ -3,7 +3,7 @@
 
 It needs Python 3.11 and the `openssl` command, version 3, and nothing else.
 The format is in docs/signatures.md. This was written from that page, and the
-tests in src/agent.rs compare its answers with those of the Rust program.
+tests in src/agent compare its answers with those of the Rust program.
 
   signatures.py sign KEY.pem            a record on standard input, a JWS out
   signatures.py entry KEY.pem           what the crew's key list needs for a first
